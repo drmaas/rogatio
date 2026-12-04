@@ -152,6 +152,55 @@ function steerPolicyFromRules(rules: Array<Record<string, unknown>>): {
   return { project, operations: compileOps(project) };
 }
 
+/** PAC steering for cleartext and TLS `steered.example` (resolver pin tests). */
+function steeredHostHttpSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-steered-http",
+    name: "steer-steered-http",
+    urlRegex: "^http://steered\\.example/",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function steeredHostHttpsSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-steered-https",
+    name: "steer-steered-https",
+    urlRegex: "^https://steered\\.example/",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function steeredHostSteerPolicy(): {
+  project: RogatioProject;
+  operations: readonly RogatioOperation[];
+} {
+  return steerPolicyFromRules([
+    steeredHostHttpSteerRule(),
+    steeredHostHttpsSteerRule(),
+  ]);
+}
+
+function fixtureSteerPolicy(): {
+  project: RogatioProject;
+  operations: readonly RogatioOperation[];
+} {
+  return steerPolicyFromRules([
+    fixtureHttpSteerRule(),
+    fixtureHttpsSteerRule(),
+  ]);
+}
+
 const PUBLIC_ADDRESS = "1.2.3.4";
 const FIXTURE_ORIGIN = "http://fixture.example";
 
@@ -861,7 +910,12 @@ describe("intercept-proxy upstream targets", () => {
     "does not open a socket for HTTP when the name resolves only to %s",
     async (address) => {
       const dialed: string[] = [];
+      const steer = steeredHostSteerPolicy();
       proxy = await startInterceptProxy({
+        policy: {
+          project: steer.project,
+          operations: steer.operations,
+        },
         resolver: {
           async lookup() {
             return [{ address, family: 4 }];
@@ -885,7 +939,12 @@ describe("intercept-proxy upstream targets", () => {
     "does not open a socket for CONNECT when the name resolves only to %s",
     async (address) => {
       const dialed: string[] = [];
+      const steer = steeredHostSteerPolicy();
       proxy = await startInterceptProxy({
+        policy: {
+          project: steer.project,
+          operations: steer.operations,
+        },
         resolver: {
           async lookup() {
             return [{ address, family: 4 }];
@@ -1508,18 +1567,13 @@ describe("intercept proxy loopback host", () => {
     expect(dialed).toEqual([]);
   });
 
-  it("rejects unsteered absolute-form HTTP and CONNECT to another authority", async () => {
-    const up = await listen((req, res) => {
-      res.writeHead(200, { "content-type": "text/plain" });
-      res.end(req.url === "/" ? "tunneled" : "proxied");
-    });
-    upstream = up.server;
+  it("rejects unsteered absolute-form HTTP and CONNECT when policy is null", async () => {
     const dialed: Array<{ port: number; address: string }> = [];
     proxy = await startInterceptProxy({
       resolver: publicResolver(),
       dial: (port, address) => {
         dialed.push({ port, address });
-        return connect(up.port, "127.0.0.1");
+        throw new Error("dialed");
       },
     });
     const port = proxy.endpoint.port;
@@ -1534,6 +1588,53 @@ describe("intercept proxy loopback host", () => {
     );
     expect(connectStatus).toBe(403);
     expect(dialed).toEqual([]);
+  });
+
+  it("rejects unsteered absolute-form HTTP and CONNECT with an active steer policy", async () => {
+    const up = await listen((req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(req.url === "/" ? "tunneled" : "proxied");
+    });
+    upstream = up.server;
+    const dialed: Array<{ port: number; address: string }> = [];
+    const steer = fixtureSteerPolicy();
+    proxy = await startInterceptProxy({
+      policy: {
+        project: steer.project,
+        operations: steer.operations,
+      },
+      resolver: publicResolver(),
+      dial: (port, address) => {
+        dialed.push({ port, address });
+        return connect(up.port, "127.0.0.1");
+      },
+    });
+    const port = proxy.endpoint.port;
+    const unsteeredHttp = await rawFetch(
+      port,
+      httpRequestText(
+        `GET http://other.example/data HTTP/1.1`,
+        "other.example",
+      ),
+    );
+    expect(unsteeredHttp.status).toBe(403);
+    const unsteeredConnect = await rawStatus(
+      port,
+      "CONNECT other.example:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n",
+    );
+    expect(unsteeredConnect).toBe(403);
+    expect(dialed).toEqual([]);
+
+    const steered = await rawFetch(
+      port,
+      httpRequestText(
+        `GET ${FIXTURE_ORIGIN}/pinned HTTP/1.1`,
+        "fixture.example",
+      ),
+    );
+    expect(steered.status).toBe(200);
+    expect(steered.body).toBe("proxied");
+    expect(dialed).toEqual([{ port: 80, address: PUBLIC_ADDRESS }]);
   });
 
   it("does not use Origin or Referer as the request-body initiator", async () => {
