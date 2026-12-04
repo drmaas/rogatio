@@ -123,6 +123,8 @@ export interface RuntimeStartResult {
 export interface ActiveRuntimePolicy {
   readonly project: unknown;
   readonly operations: readonly RogatioOperation[];
+  /** Omitted when the extension did not send `enabledGroupIds`. */
+  readonly enabledGroupIds?: readonly string[];
   readonly presetDigest: string;
 }
 
@@ -542,6 +544,10 @@ export function createNativeRuntimeController(
         activePolicy = {
           project: schemaResult.data,
           operations: compileResult.operations,
+          enabledGroupIds:
+            enabledGroups.value === undefined
+              ? undefined
+              : [...enabledGroups.value].sort(),
           presetDigest: preset.digest,
         };
 

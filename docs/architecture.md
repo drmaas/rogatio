@@ -912,11 +912,13 @@ includes `/.rogatio/mock/` and `/.rogatio/body/`. Their Host must be
 listener's bound port. The comparison is `isAllowedLoopbackHost`. The editor server
 uses the same helper with `127.0.0.1` and `localhost` only.
 
-An absolute-form `http:` request to any other authority is accepted only for port 80.
-`CONNECT` to any other authority is accepted only for port 443 and stays a blind
-tunnel. An absolute-form or `CONNECT` authority that is this listener is not
-forwarded. An absolute-form mock or response-body path on this listener is served
-only when its Host is on the same allowlist.
+Absolute-form `http:` and `CONNECT` to any other authority are denied unless an
+enabled request-body PAC route steers that host (then cleartext HTTP is port 80
+only and `CONNECT` is port 443 as a blind tunnel to the pinned address). An
+absolute-form or `CONNECT` authority that is this listener is not forwarded.
+Disabled groups do not contribute steering routes or body-rule winners. An
+absolute-form mock or response-body path on this listener is served only when its
+Host is on the same allowlist.
 
 The listener matches an upstream URL and method against the session policy's compiled
 `request-body` and `response-body` operations and keeps the highest-priority winner

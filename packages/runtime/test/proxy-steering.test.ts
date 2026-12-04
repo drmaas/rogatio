@@ -98,4 +98,30 @@ describe("proxy-steering", () => {
     expect(policyAllowsConnect(ops, "allowed.example", 443)).toBe(true);
     expect(policyAllowsConnect(ops, "allowed.example", 8443)).toBe(false);
   });
+
+  it("does not grant steering from disabled groups", () => {
+    const op = {
+      ...requestBodyOp("^http://disabled\\.example/"),
+      groupId: "g-off",
+    };
+    const ops = [op];
+    expect(requestBodyPacRoutes(ops, [])).toEqual([]);
+    expect(
+      policyAllowsAbsoluteHttp(
+        ops,
+        "http://disabled.example/secret",
+        "disabled.example",
+        [],
+      ),
+    ).toBe(false);
+    expect(policyAllowsConnect(ops, "disabled.example", 443, [])).toBe(false);
+    expect(
+      policyAllowsAbsoluteHttp(
+        ops,
+        "http://disabled.example/secret",
+        "disabled.example",
+        ["g-off"],
+      ),
+    ).toBe(true);
+  });
 });

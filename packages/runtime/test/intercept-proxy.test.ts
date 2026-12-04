@@ -1637,6 +1637,83 @@ describe("intercept proxy loopback host", () => {
     expect(dialed).toEqual([{ port: 80, address: PUBLIC_ADDRESS }]);
   });
 
+  it("does not dial disabled-group request-body steering hosts", async () => {
+    const up = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("forwarded");
+    });
+    upstream = up.server;
+    const dialed: Array<{ port: number; address: string }> = [];
+    const project = buildProject("http://unused.test", [
+      {
+        id: "steer-disabled-http",
+        name: "steer-disabled-http",
+        urlRegex: "^http://disabled\\.example/",
+        origins: [],
+        resourceTypes: ["xmlhttprequest"],
+        priority: 1,
+        method: "POST",
+        type: "request-body",
+        requestBody: { mode: "replace", body: '{"steer":true}' },
+      },
+      {
+        id: "steer-disabled-https",
+        name: "steer-disabled-https",
+        urlRegex: "^https://disabled\\.example/",
+        origins: [],
+        resourceTypes: ["xmlhttprequest"],
+        priority: 1,
+        method: "POST",
+        type: "request-body",
+        requestBody: { mode: "replace", body: '{"steer":true}' },
+      },
+    ]);
+    const operations = compileOps(project);
+    proxy = await startInterceptProxy({
+      policy: {
+        project,
+        operations,
+        enabledGroupIds: [],
+      },
+      resolver: publicResolver(),
+      dial: (port, address) => {
+        dialed.push({ port, address });
+        return connect(up.port, "127.0.0.1");
+      },
+    });
+    const port = proxy.endpoint.port;
+    const http = await rawFetch(
+      port,
+      httpRequestText(
+        "GET http://disabled.example/secret HTTP/1.1",
+        "disabled.example",
+      ),
+    );
+    expect(http.status).toBe(403);
+    const connectStatus = await rawStatus(
+      port,
+      "CONNECT disabled.example:443 HTTP/1.1\r\nHost: disabled.example:443\r\n\r\n",
+    );
+    expect(connectStatus).toBe(403);
+    expect(dialed).toEqual([]);
+
+    proxy.setPolicy({
+      project,
+      operations,
+      enabledGroupIds: ["g1"],
+    });
+    const steered = await rawFetch(
+      port,
+      httpRequestText(
+        "GET http://disabled.example/secret HTTP/1.1",
+        "disabled.example",
+      ),
+    );
+    expect(steered.status).toBe(200);
+    expect(steered.body).toBe("forwarded");
+    expect(dialed).toEqual([{ port: 80, address: PUBLIC_ADDRESS }]);
+  });
+
   it("does not use Origin or Referer as the request-body initiator", async () => {
     let seen = "";
     const up = await listen((req, res) => {

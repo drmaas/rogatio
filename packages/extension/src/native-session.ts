@@ -266,9 +266,12 @@ async function syncBodyMarkersAfterStart(
  */
 function pacRoutesFromBodyOperations(
   operations: readonly RogatioOperation[],
+  enabledGroupIds: readonly string[],
 ): readonly string[] {
+  const enabled = new Set(enabledGroupIds);
   const routes = new Set<string>();
   for (const op of operations) {
+    if (!enabled.has(op.groupId)) continue;
     if (op.kind !== "request-body") continue;
     if (!isPacSafeSource(op.matcher.source)) continue;
     const host = literalHostname(op.matcher.source);
@@ -374,7 +377,10 @@ export async function startNativeSession(
   const operations = Array.isArray(policyOps)
     ? (policyOps as RogatioOperation[])
     : [];
-  const pacRoutes = pacRoutesFromBodyOperations(operations);
+  const pacRoutes = pacRoutesFromBodyOperations(
+    operations,
+    project.enabledGroupIds,
+  );
   const enabledGroups = new Set(project.enabledGroupIds);
   const contentListener =
     operations.some((op) => op.kind === "response-body") ||

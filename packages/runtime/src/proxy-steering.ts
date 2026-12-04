@@ -7,17 +7,20 @@ import {
   steeredRequestOrigin,
 } from "@rogatio/compiler";
 import { type PacRoute, pacRouteFromEntry } from "./pac.js";
+import { operationsInEnabledGroups } from "./project-preset.js";
 
 /**
- * PAC route entries for installed request-body rules only (matches extension
+ * PAC route entries for enabled request-body rules only (matches extension
  * `pacRoutesFromBodyOperations`).
  */
 export function requestBodyPacRoutes(
   operations: readonly RogatioOperation[],
+  enabledGroupIds?: readonly string[],
 ): readonly PacRoute[] {
+  const scoped = operationsInEnabledGroups(operations, enabledGroupIds);
   const entries: string[] = [];
   const seen = new Set<string>();
-  for (const op of operations) {
+  for (const op of scoped) {
     if (op.kind !== "request-body") continue;
     if (!isPacSafeSource(op.matcher.source)) continue;
     const host = literalHostname(op.matcher.source);
@@ -106,8 +109,9 @@ export function policyAllowsAbsoluteHttp(
   operations: readonly RogatioOperation[],
   absoluteUrl: string,
   host: string,
+  enabledGroupIds?: readonly string[],
 ): boolean {
-  const routes = requestBodyPacRoutes(operations);
+  const routes = requestBodyPacRoutes(operations, enabledGroupIds);
   if (routes.length === 0) return false;
   return httpAbsoluteSteered(routes, absoluteUrl, host);
 }
@@ -116,8 +120,9 @@ export function policyAllowsConnect(
   operations: readonly RogatioOperation[],
   host: string,
   port: number,
+  enabledGroupIds?: readonly string[],
 ): boolean {
-  const routes = requestBodyPacRoutes(operations);
+  const routes = requestBodyPacRoutes(operations, enabledGroupIds);
   if (routes.length === 0) return false;
   return connectSteered(routes, host, port);
 }

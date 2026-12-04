@@ -97,6 +97,44 @@ describe("startNativeSession pacRoutes", () => {
     expect(start).toHaveBeenCalledOnce();
   });
 
+  it("omits PAC routes when the request-body group is disabled", async () => {
+    const start = vi.fn(async (config: { pacRoutes: readonly string[] }) => {
+      expect(config.pacRoutes).toEqual([]);
+      return { state: "started" as const };
+    });
+    const result = await startNativeSession({
+      extensionId: "ext",
+      nativeRuntime: {
+        start,
+        stop: async () => ({ state: "stopped" }),
+        status: async () => ({ state: "stopped" }),
+        sendPolicy: async () => undefined,
+        send: async (envelope) => {
+          if (envelope.type === "runtime.project.set") {
+            return {
+              protocol: "v1",
+              type: "runtime.project.set",
+              timestamp: Date.now(),
+              metadata: { ok: true, presetDigest: "sha256:x" },
+            };
+          }
+          return {
+            protocol: "v1",
+            type: envelope.type,
+            timestamp: Date.now(),
+            metadata: { ok: true },
+          };
+        },
+      },
+      getProject: async () => ({
+        data: bodyProject,
+        enabledGroupIds: [],
+      }),
+    });
+    expect(result.ok).toBe(true);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
   it("starts the listener for an enabled mock and installs one redirect plus the guard", async () => {
     const added: Array<{ id: number; action?: { type: string } }> = [];
     const start = vi.fn(
