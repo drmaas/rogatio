@@ -50,4 +50,11 @@ describe("runtimeControlDisabled", () => {
       stop: true,
     });
   });
+
+  it("enables Stop when stop-failed", () => {
+    expect(runtimeControlDisabled("stop-failed")).toEqual({
+      start: false,
+      stop: false,
+    });
+  });
 });

@@ -134,6 +134,7 @@ function harness(options?: {
   return {
     app,
     sent,
+    nativeRuntime: options?.native === false ? undefined : nativeRuntime,
     setFileErrors(next: typeof fileErrors) {
       fileErrors = next;
     },
@@ -224,7 +225,7 @@ describe("mock extension status", () => {
   });
 
   it("reports needs root directory for a file mock until a folder is saved", async () => {
-    const { app, sent } = harness();
+    const { app, sent, nativeRuntime } = harness();
     const project = structuredClone(mockProject);
     const rule = project.groups[0]?.rules[0];
     if (rule?.type !== "mock") throw new Error("missing mock");
@@ -265,6 +266,7 @@ describe("mock extension status", () => {
     });
     expect(saved.ok).toBe(true);
     expect(sent).not.toContain("runtime.set-file-root");
+    expect(nativeRuntime?.stop).toHaveBeenCalled();
     const afterSave = await app.handle({
       version: 1,
       command: "get-native-runtime-status",

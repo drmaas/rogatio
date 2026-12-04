@@ -67,7 +67,7 @@ interface NativeRuntimeAdapter {
  * Control-plane methods (`start`/`stop`/`status`/`sendPolicy`) are thin shims;
  * the host is running once connected and receives lifecycle envelopes directly.
  */
-function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
+export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
   let port: ChromePort | null = null;
   let connected = false;
   let counter = 0;

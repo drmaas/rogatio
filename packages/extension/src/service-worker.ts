@@ -580,6 +580,34 @@ export function createExtensionApplication(
     mockFileErrors.clear();
   }
 
+  async function abandonStaleStart(
+    startGeneration: number,
+  ): Promise<ApplicationResponse> {
+    if (startGeneration !== nativeStartGeneration) {
+      await tearDownLiveNativeSession();
+      return state();
+    }
+    return state();
+  }
+
+  async function tearDownStartAttempt(
+    startGeneration: number,
+  ): Promise<ApplicationResponse> {
+    if (startGeneration !== nativeStartGeneration) {
+      await tearDownLiveNativeSession();
+      return state();
+    }
+    await tearDownLiveNativeSession();
+    if (nativePhase === "stop-failed") {
+      return failure("extension.native-runtime-transition", {
+        reason:
+          nativeRuntimeError ??
+          "The native runtime could not be stopped; click Stop runtime and try again.",
+      });
+    }
+    return state();
+  }
+
   async function handleStartNativeRuntime(): Promise<ApplicationResponse> {
     const nativeRuntime = options.nativeRuntime;
     const extensionId = options.extensionId;
@@ -633,6 +661,14 @@ export function createExtensionApplication(
             prep = {
               kind: "failure",
               response: failure("extension.storage-failed"),
+            };
+          } else if (nativePhase === "starting") {
+            prep = {
+              kind: "failure",
+              response: failure("extension.native-runtime-transition", {
+                reason:
+                  "The native runtime is already starting; wait for it to finish or stop it first.",
+              }),
             };
           } else if (nativePhase === "stop-failed") {
             await tearDownLiveNativeSession();
@@ -711,16 +747,32 @@ export function createExtensionApplication(
       const message = error instanceof Error ? error.message : "";
       await acquireNativeLifecycle();
       try {
+        if (startGeneration !== nativeStartGeneration) {
+          return await abandonStaleStart(startGeneration);
+        }
+        nativeSessionLive = false;
+        await tearDownLiveNativeSession();
+        if (startGeneration !== nativeStartGeneration) {
+          return await abandonStaleStart(startGeneration);
+        }
+        if (nativePhase === "stop-failed") {
+          return failure("extension.native-runtime-transition", {
+            reason:
+              nativeRuntimeError ??
+              "The native runtime could not be stopped; click Stop runtime and try again.",
+          });
+        }
+        if (nativePhase === "stopped") {
+          return state();
+        }
         if (isNativeHostOriginForbiddenMessage(message)) {
           nativePhase = "failed";
-          nativeSessionLive = false;
           nativeRuntimeError = nativeHostOriginMismatchMessage(extensionId);
           return failure("extension.native-host-origin-forbidden", {
             reason: nativeRuntimeError,
           });
         }
         nativePhase = "failed";
-        nativeSessionLive = false;
         nativeRuntimeError =
           nativeRuntime.lastConnectError?.() ??
           (error instanceof Error
@@ -739,6 +791,13 @@ export function createExtensionApplication(
       console.log("[rogatio] session result:", JSON.stringify(sessionResult));
       if (!sessionResult.ok) {
         nativeSessionLive = false;
+        if (startGeneration !== nativeStartGeneration) {
+          return await abandonStaleStart(startGeneration);
+        }
+        await tearDownLiveNativeSession();
+        if (startGeneration !== nativeStartGeneration) {
+          return await abandonStaleStart(startGeneration);
+        }
         if (sessionResult.reason === "native-runtime-stop-failed") {
           nativePhase = "stop-failed";
           nativeRuntimeError = sessionResult.reason;
@@ -772,8 +831,7 @@ export function createExtensionApplication(
 
       nativeSessionLive = true;
       if (startGeneration !== nativeStartGeneration) {
-        await tearDownLiveNativeSession();
-        return state();
+        return await tearDownStartAttempt(startGeneration);
       }
       nativePhase = "started";
       nativeRuntimeError = null;
@@ -1479,7 +1537,6 @@ export function createExtensionApplication(
         return handleStartNativeRuntime();
       }
       if (request.command === "stop-native-runtime") {
-        nativeStartGeneration += 1;
         await tearDownLiveNativeSession();
         // DNR reconcile runs inside state() → projectState (full desired set).
         return state();
@@ -1573,6 +1630,9 @@ export function createExtensionApplication(
       if (!parsed.ok) return { ok: false, diagnostic: parsed.diagnostic };
       try {
         const command = parsed.value.command;
+        if (command === "stop-native-runtime") {
+          nativeStartGeneration += 1;
+        }
         if (
           command !== "start-native-runtime" &&
           serializedNativeLifecycleCommands.has(command)
