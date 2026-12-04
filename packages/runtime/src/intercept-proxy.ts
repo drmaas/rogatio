@@ -24,6 +24,10 @@ import {
 } from "./loopback-host.js";
 import { mintToken, type RenderedMock } from "./mock.js";
 import { MOCK_LISTENER_PREFIX, parseMockRedirect } from "./mock-listener.js";
+import {
+  policyAllowsAbsoluteHttp,
+  policyAllowsConnect,
+} from "./proxy-steering.js";
 import { rewriteRequestBody } from "./request-body.js";
 import {
   fetchAndRewriteAuthorizedResponse,
@@ -847,8 +851,17 @@ export async function startInterceptProxy(
         return;
       }
 
-      const method = (req.method ?? "GET").toUpperCase();
       const active = policy;
+      if (
+        active === null ||
+        !policyAllowsAbsoluteHttp(active.operations, targetUrl, target.hostname)
+      ) {
+        discardRequestBody(req);
+        endEmpty(res, 403, { connectionClose: true });
+        return;
+      }
+
+      const method = (req.method ?? "GET").toUpperCase();
       const requestOp =
         active === null
           ? null
@@ -1264,6 +1277,13 @@ export async function startInterceptProxy(
       return;
     }
     if (parsed.port !== 443) {
+      endConnect(clientSocket, 403, "Forbidden");
+      return;
+    }
+    if (
+      policy === null ||
+      !policyAllowsConnect(policy.operations, parsed.host, parsed.port)
+    ) {
       endConnect(clientSocket, 403, "Forbidden");
       return;
     }

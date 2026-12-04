@@ -73,14 +73,21 @@ function buildProject(
         id: "g1",
         name: "group",
         rules: rules.map((rule) => {
-          const { urlRegex, origins: _origins, ...rest } = rule;
+          const {
+            urlRegex,
+            origins: _origins,
+            source: explicitSource,
+            ...rest
+          } = rule;
           return {
             ...rest,
-            source: {
-              key: "url",
-              operator: "regex",
-              value: urlRegex as string,
-            },
+            source:
+              explicitSource ??
+              ({
+                key: "url",
+                operator: "regex",
+                value: urlRegex as string,
+              } as RogatioProject["groups"][0]["rules"][0]["source"]),
           };
         }) as RogatioProject["groups"][0]["rules"],
       },
@@ -92,6 +99,57 @@ function compileOps(project: RogatioProject): readonly RogatioOperation[] {
   const result = compileProject(project);
   if (!result.ok) throw new Error("compile failed");
   return result.operations;
+}
+
+/** Installs PAC steering for cleartext `fixture.example` (response-body tests). */
+function fixtureHttpSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-fixture-http",
+    name: "steer-fixture-http",
+    urlRegex: "^http://fixture\\.example/submit$",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function fixtureHttpsSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-fixture-https",
+    name: "steer-fixture-https",
+    urlRegex: "^https://fixture\\.example/submit$",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function loopbackHttpSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-loopback-http",
+    name: "steer-loopback-http",
+    urlRegex: "^http://127\\.0\\.0\\.1/ping$",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function steerPolicyFromRules(rules: Array<Record<string, unknown>>): {
+  project: RogatioProject;
+  operations: readonly RogatioOperation[];
+} {
+  const project = buildProject("http://unused.test", rules);
+  return { project, operations: compileOps(project) };
 }
 
 const PUBLIC_ADDRESS = "1.2.3.4";
@@ -243,6 +301,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -322,6 +381,17 @@ describe("intercept-proxy data path", () => {
     upstream = up.server;
     const project = buildProject(up.origin, [
       {
+        id: "steer-example-http",
+        name: "steer-example-http",
+        urlRegex: "^http://example\\.com/steer$",
+        origins: [],
+        resourceTypes: ["xmlhttprequest"],
+        priority: 1,
+        method: "POST",
+        type: "request-body",
+        requestBody: { mode: "replace", body: '{"steer":true}' },
+      },
+      {
         id: "r-slow",
         name: "slow",
         urlRegex: "^http://example\\.com/(a|aa)+$",
@@ -357,6 +427,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -386,8 +457,12 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const dialed: Array<{ port: number; address: string }> = [];
+    const steer = steerPolicyFromRules([fixtureHttpsSteerRule()]);
     proxy = await startInterceptProxy({
-      policy: null,
+      policy: {
+        project: steer.project,
+        operations: steer.operations,
+      },
       resolver: publicResolver(),
       dial: (port, address) => {
         dialed.push({ port, address });
@@ -443,6 +518,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -472,6 +548,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -834,7 +911,12 @@ describe("intercept-proxy upstream targets", () => {
     upstream = up.server;
     const dialed: Array<{ port: number; address: string }> = [];
     const lookedUp: string[] = [];
+    const steer = steerPolicyFromRules([fixtureHttpSteerRule()]);
     proxy = await startInterceptProxy({
+      policy: {
+        project: steer.project,
+        operations: steer.operations,
+      },
       resolver: {
         async lookup(hostname) {
           lookedUp.push(hostname);
@@ -888,15 +970,14 @@ describe("intercept-proxy upstream targets", () => {
     });
     upstream = up.server;
     const dialed: Array<{ port: number; address: string }> = [];
+    const localSteer = steerPolicyFromRules([loopbackHttpSteerRule()]);
     proxy = await startInterceptProxy({
       policy: {
         project: {
-          version: 2,
-          name: "local",
-          groups: [],
+          ...localSteer.project,
           requestBodyPolicy: { localOrigins: ["http://127.0.0.1"] },
         },
-        operations: [],
+        operations: localSteer.operations,
         localOrigins: ["http://127.0.0.1"],
       },
       resolver: {
@@ -1427,7 +1508,7 @@ describe("intercept proxy loopback host", () => {
     expect(dialed).toEqual([]);
   });
 
-  it("still proxies absolute-form HTTP and CONNECT to another authority", async () => {
+  it("rejects unsteered absolute-form HTTP and CONNECT to another authority", async () => {
     const up = await listen((req, res) => {
       res.writeHead(200, { "content-type": "text/plain" });
       res.end(req.url === "/" ? "tunneled" : "proxied");
@@ -1446,17 +1527,13 @@ describe("intercept proxy loopback host", () => {
       port,
       httpRequestText(`GET ${FIXTURE_ORIGIN}/data HTTP/1.1`, "fixture.example"),
     );
-    expect(http.status).toBe(200);
-    expect(http.body).toBe("proxied");
+    expect(http.status).toBe(403);
     const connectStatus = await rawStatus(
       port,
       "CONNECT fixture.example:443 HTTP/1.1\r\nHost: fixture.example:443\r\n\r\n",
     );
-    expect(connectStatus).toBe(200);
-    expect(dialed).toEqual([
-      { port: 80, address: PUBLIC_ADDRESS },
-      { port: 443, address: PUBLIC_ADDRESS },
-    ]);
+    expect(connectStatus).toBe(403);
+    expect(dialed).toEqual([]);
   });
 
   it("does not use Origin or Referer as the request-body initiator", async () => {
