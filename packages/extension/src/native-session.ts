@@ -383,7 +383,9 @@ export async function startNativeSession(
   );
   const enabledGroups = new Set(project.enabledGroupIds);
   const contentListener =
-    operations.some((op) => op.kind === "response-body") ||
+    operations.some(
+      (op) => op.kind === "response-body" && enabledGroups.has(op.groupId),
+    ) ||
     operations.some(
       (op) => op.kind === "mock" && enabledGroups.has(op.groupId),
     );
@@ -420,7 +422,7 @@ export async function startNativeSession(
   ) {
     const responseOps = operations.filter(
       (op): op is Extract<RogatioOperation, { kind: "response-body" }> =>
-        op.kind === "response-body",
+        op.kind === "response-body" && enabledGroups.has(op.groupId),
     );
     const responseBodyToken = proxy.responseBodyToken;
     if (

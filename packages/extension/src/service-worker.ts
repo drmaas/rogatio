@@ -417,6 +417,50 @@ export function createExtensionApplication(
   /** Save clears the overlay until the next host start or stop. */
   let ignoreHostMockFileErrors = false;
 
+  async function getActiveProjectForNativeSession(): Promise<{
+    data: unknown;
+    enabledGroupIds: readonly string[];
+    fileRoot?: string;
+  } | null> {
+    const current = await repository.state();
+    if (!current.ok) return null;
+    const projectId = current.value.activeProjectId;
+    if (!projectId) return null;
+    const project = current.value.projects[projectId];
+    if (!project) return null;
+    return {
+      data: project.data,
+      enabledGroupIds: project.enabledGroupIds,
+      ...(typeof project.mockFileRoot === "string"
+        ? { fileRoot: project.mockFileRoot }
+        : {}),
+    };
+  }
+
+  /** Immutable session: stop PAC, proxy listener, and response-body redirects. */
+  async function tearDownLiveNativeSession(): Promise<void> {
+    if (nativePhase !== "started" || options.nativeRuntime === undefined) {
+      return;
+    }
+    await stopNativeSession({
+      extensionId: options.extensionId ?? "",
+      nativeRuntime: options.nativeRuntime,
+      getProject: getActiveProjectForNativeSession,
+      bodyMarkers:
+        options.chromeApi === undefined
+          ? undefined
+          : {
+              api: options.chromeApi,
+              runtimeStripPathAvailable:
+                options.runtimeStripPathAvailable === true,
+            },
+    });
+    nativePhase = "stopped";
+    nativeRuntimeError = null;
+    ignoreHostMockFileErrors = false;
+    mockFileErrors.clear();
+  }
+
   async function refreshMockFileErrors(): Promise<void> {
     if (
       ignoreHostMockFileErrors ||
@@ -905,6 +949,7 @@ export function createExtensionApplication(
           ? conflict(result.current)
           : failure("extension.not-found");
       }
+      await tearDownLiveNativeSession();
       pendingProjectId = projectId;
       const projection = await projectState(result.value);
       return {
@@ -955,6 +1000,7 @@ export function createExtensionApplication(
           ? conflict(result.current)
           : failure("extension.storage-failed");
       }
+      await tearDownLiveNativeSession();
       ignoreHostMockFileErrors = true;
       mockFileErrors.clear();
       await state();
@@ -1038,6 +1084,7 @@ export function createExtensionApplication(
           ? failure("extension.not-found")
           : failure("extension.invalid-message");
       }
+      await tearDownLiveNativeSession();
       await state();
       return { ok: true, value: result.value };
     }
@@ -1086,6 +1133,7 @@ export function createExtensionApplication(
       }
       const result = await repository.removeProject(projectId);
       if (!result.ok) return failure("extension.not-found");
+      await tearDownLiveNativeSession();
       await state();
       return { ok: true, value: result.value };
     }
@@ -1109,6 +1157,7 @@ export function createExtensionApplication(
         data.enabled,
       );
       if (!result.ok) return failure("extension.not-found");
+      await tearDownLiveNativeSession();
       // Unified install() replaces both Rogatio DNR bands (ADR 0009). Do not
       // pass a redirect/query-only subset here — that treats live headers as
       // orphans. projectState via state() installs the full desired set.
@@ -1245,37 +1294,7 @@ export function createExtensionApplication(
         return state();
       }
       if (request.command === "stop-native-runtime") {
-        await stopNativeSession({
-          extensionId: options.extensionId ?? "",
-          nativeRuntime: options.nativeRuntime,
-          getProject: async () => {
-            const current = await repository.state();
-            if (!current.ok) return null;
-            const projectId = current.value.activeProjectId;
-            if (!projectId) return null;
-            const project = current.value.projects[projectId];
-            if (!project) return null;
-            return {
-              data: project.data,
-              enabledGroupIds: project.enabledGroupIds,
-              ...(typeof project.mockFileRoot === "string"
-                ? { fileRoot: project.mockFileRoot }
-                : {}),
-            };
-          },
-          bodyMarkers:
-            options.chromeApi === undefined
-              ? undefined
-              : {
-                  api: options.chromeApi,
-                  runtimeStripPathAvailable:
-                    options.runtimeStripPathAvailable === true,
-                },
-        });
-        nativePhase = "stopped";
-        nativeRuntimeError = null;
-        ignoreHostMockFileErrors = false;
-        mockFileErrors.clear();
+        await tearDownLiveNativeSession();
         // DNR reconcile runs inside state() → projectState (full desired set).
         return state();
       }

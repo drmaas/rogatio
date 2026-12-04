@@ -265,6 +265,11 @@ describe("mock extension status", () => {
     });
     expect(saved.ok).toBe(true);
     expect(sent).toContain("runtime.set-file-root");
+    const restarted = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(restarted.ok).toBe(true);
     const ready = await app.handle({ version: 1, command: "get-state" });
     expect(ready).toMatchObject({
       ok: true,
@@ -444,6 +449,7 @@ describe("mock extension status", () => {
       data: mockProject,
     });
     expect(saved.ok).toBe(true);
+    setFileErrors([]);
     await app.handle({
       version: 1,
       command: "set-group-enabled",
@@ -451,6 +457,11 @@ describe("mock extension status", () => {
       groupId: "group-mock",
       enabled: true,
     });
+    const restarted = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(restarted.ok).toBe(true);
     const cleared = await app.handle({ version: 1, command: "get-state" });
     expect(cleared).toMatchObject({
       ok: true,

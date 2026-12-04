@@ -128,13 +128,27 @@ describe(" request-body extension session (future API)", () => {
   });
 
   it("policy change removes old routing before new policy activates", async () => {
-    const { app } = harness();
+    const { app, nativeRuntime } = harness();
     await prepare(app);
     await app.handle({ version: 1, command: "start-native-runtime" });
 
-    // Changing project, enablement, permission, local-origin should tear down session
-    // and require new explicit start
-    expect(app).toBeDefined();
+    const disabled = await app.handle({
+      version: 1,
+      command: "set-group-enabled",
+      projectId: "request-body-project",
+      groupId: "group-body",
+      enabled: false,
+    });
+    expect(disabled.ok).toBe(true);
+    expect(nativeRuntime.stop).toHaveBeenCalledOnce();
+    const status = await app.handle({
+      version: 1,
+      command: "get-native-runtime-status",
+    });
+    expect(status).toMatchObject({
+      ok: true,
+      value: { nativeRuntimeState: { phase: "stopped" } },
+    });
   });
 
   it("permission revocation removes routing", async () => {

@@ -353,6 +353,10 @@ importers:
       '@rogatio/schema':
         specifier: workspace:*
         version: link:../schema
+    devDependencies:
+      '@rogatio/runtime':
+        specifier: workspace:*
+        version: link:../runtime
 
   packages/requestly-import:
     dependencies:

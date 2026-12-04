@@ -97,6 +97,130 @@ describe("startNativeSession pacRoutes", () => {
     expect(start).toHaveBeenCalledOnce();
   });
 
+  it("does not start the content listener or install response-body redirects when every group is disabled", async () => {
+    const start = vi.fn(
+      async (config: {
+        contentListener: boolean;
+        pacRoutes: readonly string[];
+      }) => {
+        expect(config.contentListener).toBe(false);
+        expect(config.pacRoutes).toEqual([]);
+        return { state: "started" as const };
+      },
+    );
+    const updateRules = vi.fn();
+    const result = await startNativeSession({
+      extensionId: "ext",
+      nativeRuntime: {
+        start,
+        stop: async () => ({ state: "stopped" }),
+        status: async () => ({ state: "stopped" }),
+        sendPolicy: async () => undefined,
+        send: async (envelope) => ({
+          protocol: "v1",
+          type: envelope.type,
+          timestamp: Date.now(),
+          metadata: { ok: true, presetDigest: "sha256:x" },
+        }),
+      },
+      getProject: async () => ({
+        data: bodyProject,
+        enabledGroupIds: [],
+      }),
+      bodyMarkers: {
+        api: {
+          storage: {
+            local: {
+              get: async () => ({}),
+              set: async () => undefined,
+            },
+          },
+          declarativeNetRequest: {
+            getSessionRules: async () => [],
+            updateSessionRules: updateRules,
+          },
+        } as never,
+        runtimeStripPathAvailable: false,
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(updateRules).not.toHaveBeenCalled();
+  });
+
+  it("steers only hosts from enabled request-body groups in a mixed project", async () => {
+    const mixedProject = {
+      version: 2,
+      name: "Mixed",
+      groups: [
+        {
+          id: "group-on",
+          name: "On group",
+          rules: [
+            {
+              id: "rule-on",
+              name: "On rule",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://enabled\\.example/submit$",
+              },
+              resourceTypes: ["xmlhttprequest"],
+              priority: 1,
+              method: "POST",
+              type: "request-body",
+              requestBody: { mode: "replace", body: "{}" },
+            },
+          ],
+        },
+        {
+          id: "group-off",
+          name: "Off group",
+          rules: [
+            {
+              id: "rule-off",
+              name: "Off rule",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://disabled\\.example/submit$",
+              },
+              resourceTypes: ["xmlhttprequest"],
+              priority: 1,
+              method: "POST",
+              type: "request-body",
+              requestBody: { mode: "replace", body: "{}" },
+            },
+          ],
+        },
+      ],
+    };
+    const start = vi.fn(async (config: { pacRoutes: readonly string[] }) => {
+      expect(config.pacRoutes).toEqual(["steer:http://enabled.example"]);
+      return { state: "started" as const };
+    });
+    const result = await startNativeSession({
+      extensionId: "ext",
+      nativeRuntime: {
+        start,
+        stop: async () => ({ state: "stopped" }),
+        status: async () => ({ state: "stopped" }),
+        sendPolicy: async () => undefined,
+        send: async (envelope) => ({
+          protocol: "v1",
+          type: envelope.type,
+          timestamp: Date.now(),
+          metadata: { ok: true, presetDigest: "sha256:x" },
+        }),
+      },
+      getProject: async () => ({
+        data: mixedProject,
+        enabledGroupIds: ["group-on"],
+      }),
+    });
+    expect(result.ok).toBe(true);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
   it("omits PAC routes when the request-body group is disabled", async () => {
     const start = vi.fn(async (config: { pacRoutes: readonly string[] }) => {
       expect(config.pacRoutes).toEqual([]);

@@ -1188,6 +1188,15 @@ export async function startInterceptProxy(
       res.end();
       return;
     }
+    const enabledForResponseBody =
+      active.enabledGroupIds === undefined
+        ? true
+        : new Set(active.enabledGroupIds).has(operation.groupId);
+    if (!enabledForResponseBody) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
     if (
       operation.matcher.method !== undefined &&
       operation.matcher.method !== "GET"

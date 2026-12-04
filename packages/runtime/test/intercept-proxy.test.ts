@@ -1817,6 +1817,151 @@ describe("intercept proxy loopback host", () => {
     });
     spy.mockRestore();
   });
+
+  it("lets an enabled lower-priority request-body rule win over a disabled higher-priority rule", async () => {
+    let seen = "";
+    const up = await listen((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        seen = Buffer.concat(chunks).toString("utf8");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"forwarded":true}');
+      });
+    });
+    const project: RogatioProject = {
+      version: 2,
+      name: "pick-highest-enabled",
+      groups: [
+        {
+          id: "disabled-group",
+          name: "disabled",
+          rules: [
+            {
+              id: "high-disabled",
+              name: "high",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://fixture\\.example/submit$",
+              },
+              resourceTypes: ["xmlhttprequest"],
+              priority: 100,
+              method: "POST",
+              type: "request-body",
+              requestBody: { mode: "replace", body: '{"high":true}' },
+            },
+          ],
+        },
+        {
+          id: "enabled-group",
+          name: "enabled",
+          rules: [
+            {
+              id: "low-enabled",
+              name: "low",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://fixture\\.example/submit$",
+              },
+              resourceTypes: ["xmlhttprequest"],
+              priority: 10,
+              method: "POST",
+              type: "request-body",
+              requestBody: { mode: "replace", body: '{"low":true}' },
+            },
+          ],
+        },
+      ],
+    };
+    const operations = compileOps(project);
+    proxy = await startInterceptProxy({
+      policy: {
+        project,
+        operations,
+        enabledGroupIds: ["enabled-group"],
+      },
+      resolver: publicResolver(),
+      dial: dialFixture(up.port),
+    });
+    const result = await proxyFetch(
+      proxy.endpoint,
+      `${FIXTURE_ORIGIN}/submit`,
+      {
+        method: "POST",
+        body: '{"original":true}',
+      },
+    );
+    expect(result.status).toBe(200);
+    expect(seen).toBe('{"low":true}');
+    await proxy.stop();
+    await closeServer(up.server);
+    proxy = undefined;
+  });
+
+  it("refuses a response-body redirect for a disabled group without fetching upstream", async () => {
+    const up = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("upstream");
+    });
+    upstream = up.server;
+    const project: RogatioProject = {
+      version: 2,
+      name: "disabled-response-body",
+      groups: [
+        {
+          id: "g-disabled",
+          name: "off",
+          rules: [
+            {
+              id: "r-resp",
+              name: "resp",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://fixture\\.example/page$",
+              },
+              resourceTypes: ["main_frame"],
+              priority: 10,
+              type: "response-body",
+              responseBody: {
+                replacements: [
+                  { pattern: "upstream", replacement: "rewritten" },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const operations = compileOps(project);
+    proxy = await startInterceptProxy({
+      policy: {
+        project,
+        operations,
+        enabledGroupIds: [],
+        presetDigest: MOCK_DIGEST,
+      },
+      resolver: publicResolver(),
+      dial: dialFixture(up.port),
+      outbound: {
+        resolver: publicResolver(),
+        transport: recordingTransport(up.port),
+      },
+    });
+    const result = await originGet(
+      proxy.endpoint.port,
+      listenerPath(
+        proxy.responseBodyToken,
+        "r-resp",
+        MOCK_DIGEST,
+        `${FIXTURE_ORIGIN}/page`,
+      ),
+    );
+    expect(result.status).toBe(403);
+    expect(result.body).toBe("");
+  });
 });
 
 describe("readBoundedBody", () => {

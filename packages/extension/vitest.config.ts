@@ -14,6 +14,7 @@ export default defineConfig({
       ),
       "@rogatio/editor": resolve(packageRoot, "editor/src/index.ts"),
       "@rogatio/dry-run": resolve(packageRoot, "dry-run/src/index.ts"),
+      "@rogatio/runtime": resolve(packageRoot, "runtime/src/index.ts"),
     },
   },
   test: {
