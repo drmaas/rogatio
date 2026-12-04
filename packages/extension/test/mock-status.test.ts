@@ -264,7 +264,15 @@ describe("mock extension status", () => {
       root: "/var/mocks",
     });
     expect(saved.ok).toBe(true);
-    expect(sent).toContain("runtime.set-file-root");
+    expect(sent).not.toContain("runtime.set-file-root");
+    const afterSave = await app.handle({
+      version: 1,
+      command: "get-native-runtime-status",
+    });
+    expect(afterSave).toMatchObject({
+      ok: true,
+      value: { nativeRuntimeState: { phase: "stopped" } },
+    });
     const restarted = await app.handle({
       version: 1,
       command: "start-native-runtime",
@@ -277,8 +285,54 @@ describe("mock extension status", () => {
     });
   });
 
-  it("does not save a folder the running host rejects", async () => {
-    const { app, sent } = harness({ rejectSetFileRoot: true });
+  it("does not tear down the live session when mock file root storage fails", async () => {
+    let stored: unknown;
+    let persistMockRoot = true;
+    const nativeRuntime = {
+      start: vi.fn(async () => ({
+        state: "started" as const,
+        proxy: { host: "127.0.0.1", port: 9, responseBodyToken: "rb" },
+      })),
+      stop: vi.fn(async () => ({ state: "stopped" as const })),
+      status: vi.fn(async () => ({ state: "started" as const })),
+      sendPolicy: vi.fn(async () => undefined),
+      send: vi.fn(async (envelope: { type: string }) => {
+        if (envelope.type === "mock.connect") {
+          return {
+            protocol: "v1" as const,
+            type: "mock.connect",
+            timestamp: 1,
+            metadata: { mocks: [{ ruleId: "rule-mock", token: "tok" }] },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          timestamp: 1,
+          metadata: { ok: true, presetDigest: "sha256:abc" },
+        };
+      }),
+    };
+    const app = createExtensionApplication({
+      storage: {
+        read: async () => stored,
+        compareAndSwap: async (previous: unknown, next: unknown) => {
+          if (!persistMockRoot) return false;
+          if (stored !== previous) return false;
+          stored = next;
+          return true;
+        },
+      },
+      installer: {
+        current: async () => [],
+        install: async () => ({ ok: true as const }),
+      },
+      nativeRuntime,
+      extensionId: "test-extension-id",
+      chromeApi: chromeApi() as never,
+      generateId: () => "mock-project",
+      now: () => 1,
+    });
     const project = structuredClone(mockProject);
     const rule = project.groups[0]?.rules[0];
     if (rule?.type !== "mock") throw new Error("missing mock");
@@ -296,24 +350,23 @@ describe("mock extension status", () => {
       enabled: true,
     });
     await app.handle({ version: 1, command: "start-native-runtime" });
+    nativeRuntime.stop.mockClear();
+    persistMockRoot = false;
     const saved = await app.handle({
       version: 1,
       command: "set-mock-file-root",
       projectId: "mock-project",
       root: "/var/mocks",
     });
-    expect(saved).toMatchObject({
-      ok: false,
-      diagnostic: {
-        code: "extension.invalid-message",
-        params: { reason: "runtime.root-invalid" },
-      },
+    expect(saved).toMatchObject({ ok: false });
+    expect(nativeRuntime.stop).not.toHaveBeenCalled();
+    const status = await app.handle({
+      version: 1,
+      command: "get-native-runtime-status",
     });
-    expect(sent).toContain("runtime.set-file-root");
-    const state = await app.handle({ version: 1, command: "get-state" });
-    expect(state).toMatchObject({
+    expect(status).toMatchObject({
       ok: true,
-      value: { ruleStatuses: [{ status: "needs root directory" }] },
+      value: { nativeRuntimeState: { phase: "started" } },
     });
   });
 

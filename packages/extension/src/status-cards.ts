@@ -120,7 +120,11 @@ export function shouldShowRuntimeDiagnostics(
   phase: string | undefined,
 ): boolean {
   const current = phase ?? "stopped";
-  return current === "failed" || current === "unsupported";
+  return (
+    current === "failed" ||
+    current === "stop-failed" ||
+    current === "unsupported"
+  );
 }
 
 /** AI card heading tone. Mirrors the sidebar mapping. */

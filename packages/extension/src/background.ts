@@ -381,7 +381,7 @@ function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
             metadata: {},
           });
         } catch {
-          // The browser may already have disconnected the host.
+          stopFailed = true;
         }
       }
       connected = false;

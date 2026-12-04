@@ -398,6 +398,8 @@ function operationStatuses(
 
 export interface ExtensionApplication {
   handle(value: unknown): Promise<ApplicationResponse>;
+  /** Resolves when serialized native lifecycle commands have finished. */
+  whenNativeLifecycleIdle(): Promise<void>;
 }
 
 export function createExtensionApplication(
@@ -414,6 +416,46 @@ export function createExtensionApplication(
   let nativeRuntimeError: string | null = null;
   /** Bumped on active-project mutations so in-flight starts abort after completion. */
   let nativeStartGeneration = 0;
+  const serializedNativeLifecycleCommands = new Set<string>([
+    "start-native-runtime",
+    "stop-native-runtime",
+    "import-project",
+    "create-project",
+    "save-project",
+    "set-group-enabled",
+    "set-mock-file-root",
+    "switch-project",
+    "remove-project",
+  ]);
+  let nativeLifecycleMutex: Promise<void> = Promise.resolve();
+  let nativeLifecycleMutexRelease: (() => void) | undefined;
+
+  async function acquireNativeLifecycle(): Promise<void> {
+    const waitFor = nativeLifecycleMutex;
+    let release!: () => void;
+    nativeLifecycleMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await waitFor;
+    nativeLifecycleMutexRelease = release;
+  }
+
+  function releaseNativeLifecycle(): void {
+    const release = nativeLifecycleMutexRelease;
+    nativeLifecycleMutexRelease = undefined;
+    release?.();
+  }
+
+  function withNativeLifecycle<T>(task: () => Promise<T>): Promise<T> {
+    return (async () => {
+      await acquireNativeLifecycle();
+      try {
+        return await task();
+      } finally {
+        releaseNativeLifecycle();
+      }
+    })();
+  }
   /** True after `startNativeSession` succeeds until teardown completes. */
   let nativeSessionLive = false;
   let pendingProjectId: string | null = null;
@@ -536,6 +578,210 @@ export function createExtensionApplication(
     nativeRuntimeError = null;
     ignoreHostMockFileErrors = false;
     mockFileErrors.clear();
+  }
+
+  async function handleStartNativeRuntime(): Promise<ApplicationResponse> {
+    const nativeRuntime = options.nativeRuntime;
+    const extensionId = options.extensionId;
+    if (nativeRuntime === undefined || extensionId === undefined) {
+      return failure("extension.native-runtime-unavailable");
+    }
+
+    type StartPrep =
+      | { readonly kind: "failure"; readonly response: ApplicationResponse }
+      | {
+          readonly kind: "ready";
+          readonly startGeneration: number;
+          readonly projectData: unknown;
+          readonly enabledGroupIds: readonly string[];
+          readonly mockFileRoot?: string;
+        };
+
+    let prep: StartPrep;
+    await acquireNativeLifecycle();
+    try {
+      console.log("[rogatio] start-native-runtime invoked");
+      const current = await repository.state();
+      if (!current.ok) {
+        console.log("[rogatio] storage failed");
+        prep = {
+          kind: "failure",
+          response: failure("extension.storage-failed"),
+        };
+      } else {
+        const projectId = current.value.activeProjectId;
+        const project = projectId
+          ? current.value.projects[projectId]
+          : undefined;
+        if (projectId && !project) {
+          console.log("[rogatio] project not found:", projectId);
+          prep = { kind: "failure", response: failure("extension.not-found") };
+        } else {
+          const projectData = project?.data ?? {
+            version: PROJECT_VERSION,
+            name: "Untitled project",
+            groups: [],
+          };
+          const enabledGroupIds = project?.enabledGroupIds ?? [];
+          console.log(
+            "[rogatio] compiling project:",
+            project ? project.data?.name : "(empty)",
+          );
+          const compileResult = compileProject(projectData);
+          if (!compileResult.ok) {
+            console.log("[rogatio] compile failed");
+            prep = {
+              kind: "failure",
+              response: failure("extension.storage-failed"),
+            };
+          } else if (nativePhase === "stop-failed") {
+            await tearDownLiveNativeSession();
+            if (nativePhase === "stop-failed") {
+              prep = {
+                kind: "failure",
+                response: failure("extension.native-runtime-transition", {
+                  reason:
+                    nativeRuntimeError ??
+                    "The native runtime could not be stopped; click Stop runtime and try again.",
+                }),
+              };
+            } else {
+              nativeStartGeneration += 1;
+              const startGeneration = nativeStartGeneration;
+              nativePhase = "starting";
+              nativeRuntimeError = null;
+              prep = {
+                kind: "ready",
+                startGeneration,
+                projectData,
+                enabledGroupIds,
+                ...(typeof project?.mockFileRoot === "string"
+                  ? { mockFileRoot: project.mockFileRoot }
+                  : {}),
+              };
+            }
+          } else {
+            nativeStartGeneration += 1;
+            const startGeneration = nativeStartGeneration;
+            nativePhase = "starting";
+            nativeRuntimeError = null;
+            prep = {
+              kind: "ready",
+              startGeneration,
+              projectData,
+              enabledGroupIds,
+              ...(typeof project?.mockFileRoot === "string"
+                ? { mockFileRoot: project.mockFileRoot }
+                : {}),
+            };
+          }
+        }
+      }
+    } finally {
+      releaseNativeLifecycle();
+    }
+
+    if (prep.kind === "failure") return prep.response;
+
+    const { startGeneration, projectData, enabledGroupIds, mockFileRoot } =
+      prep;
+    console.log("[rogatio] starting native session, extensionId:", extensionId);
+    let sessionResult: Awaited<ReturnType<typeof startNativeSession>>;
+    try {
+      sessionResult = await startNativeSession({
+        extensionId,
+        nativeRuntime,
+        getProject: async () => ({
+          data: projectData,
+          enabledGroupIds,
+          ...(typeof mockFileRoot === "string"
+            ? { fileRoot: mockFileRoot }
+            : {}),
+        }),
+        bodyMarkers:
+          options.chromeApi === undefined
+            ? undefined
+            : {
+                api: options.chromeApi,
+                runtimeStripPathAvailable:
+                  options.runtimeStripPathAvailable === true,
+              },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      await acquireNativeLifecycle();
+      try {
+        if (isNativeHostOriginForbiddenMessage(message)) {
+          nativePhase = "failed";
+          nativeSessionLive = false;
+          nativeRuntimeError = nativeHostOriginMismatchMessage(extensionId);
+          return failure("extension.native-host-origin-forbidden", {
+            reason: nativeRuntimeError,
+          });
+        }
+        nativePhase = "failed";
+        nativeSessionLive = false;
+        nativeRuntimeError =
+          nativeRuntime.lastConnectError?.() ??
+          (error instanceof Error
+            ? error.message
+            : "The native runtime failed before it could start.");
+        return failure("extension.native-runtime-transition", {
+          reason: nativeRuntimeError,
+        });
+      } finally {
+        releaseNativeLifecycle();
+      }
+    }
+
+    await acquireNativeLifecycle();
+    try {
+      console.log("[rogatio] session result:", JSON.stringify(sessionResult));
+      if (!sessionResult.ok) {
+        nativeSessionLive = false;
+        if (sessionResult.reason === "native-runtime-stop-failed") {
+          nativePhase = "stop-failed";
+          nativeRuntimeError = sessionResult.reason;
+          return failure("extension.native-runtime-transition", {
+            reason: nativeRuntimeError,
+          });
+        }
+        nativePhase = "failed";
+        if (sessionResult.reason === "extension.native-host-origin-forbidden") {
+          nativeRuntimeError = nativeHostOriginMismatchMessage(extensionId);
+          return failure("extension.native-host-origin-forbidden", {
+            reason: nativeRuntimeError,
+          });
+        }
+        nativeRuntimeError =
+          nativeRuntime.lastConnectError?.() ?? sessionResult.reason;
+        if (sessionResult.reason === "extension.native-host-missing") {
+          return failure("extension.native-host-missing", {
+            reason: nativeRuntimeError,
+          });
+        }
+        if (sessionResult.reason === "extension.request-body-needs-trust") {
+          return failure("extension.request-body-needs-trust", {
+            reason: nativeRuntimeError,
+          });
+        }
+        return failure("extension.native-runtime-transition", {
+          reason: nativeRuntimeError,
+        });
+      }
+
+      nativeSessionLive = true;
+      if (startGeneration !== nativeStartGeneration) {
+        await tearDownLiveNativeSession();
+        return state();
+      }
+      nativePhase = "started";
+      nativeRuntimeError = null;
+      ignoreHostMockFileErrors = false;
+      return state();
+    } finally {
+      releaseNativeLifecycle();
+    }
   }
 
   async function refreshMockFileErrors(): Promise<void> {
@@ -1125,35 +1371,6 @@ export function createExtensionApplication(
           }
         }
       }
-      if (nativePhase === "started" && options.nativeRuntime?.send) {
-        try {
-          const pushed = await options.nativeRuntime.send({
-            protocol: "v1",
-            type: "runtime.set-file-root",
-            timestamp: Date.now(),
-            metadata: {
-              path: typeof root === "string" && root !== "" ? root : null,
-            },
-          });
-          if (pushed.metadata.ok !== true) {
-            const reason =
-              typeof pushed.metadata.error === "string"
-                ? pushed.metadata.error
-                : "runtime.root-invalid";
-            return failure("extension.invalid-message", { reason });
-          }
-          if (typeof pushed.metadata.path === "string") {
-            root = pushed.metadata.path;
-          }
-        } catch (error) {
-          if (nativeHostMissingMessage(error)) {
-            return failure("extension.native-host-missing");
-          }
-          return failure("extension.invalid-message", {
-            reason: "runtime.root-invalid",
-          });
-        }
-      }
       const before = await fingerprintActiveProject();
       const result = await repository.setMockFileRoot(projectId, root);
       if (!result.ok) {
@@ -1259,135 +1476,10 @@ export function createExtensionApplication(
           : failure("extension.native-runtime-unavailable");
       }
       if (request.command === "start-native-runtime") {
-        console.log("[rogatio] start-native-runtime invoked");
-        const current = await repository.state();
-        if (!current.ok) {
-          console.log("[rogatio] storage failed");
-          return failure("extension.storage-failed");
-        }
-        const projectId = current.value.activeProjectId;
-        const project = projectId
-          ? current.value.projects[projectId]
-          : undefined;
-        if (projectId && !project) {
-          console.log("[rogatio] project not found:", projectId);
-          return failure("extension.not-found");
-        }
-        // Starting without an active project is valid: first-run AI flows
-        // (Dashboard "Create using AI") need the native runtime and its AI
-        // channel before any project exists. Start against an empty project.
-        const projectData = project?.data ?? {
-          version: PROJECT_VERSION,
-          name: "Untitled project",
-          groups: [],
-        };
-        const enabledGroupIds = project?.enabledGroupIds ?? [];
-
-        console.log(
-          "[rogatio] compiling project:",
-          project ? project.data?.name : "(empty)",
-        );
-        const compileResult = compileProject(projectData);
-        if (!compileResult.ok) {
-          console.log("[rogatio] compile failed");
-          return failure("extension.storage-failed");
-        }
-        nativeStartGeneration += 1;
-        const startGeneration = nativeStartGeneration;
-        nativePhase = "starting";
-        nativeRuntimeError = null;
-        console.log(
-          "[rogatio] starting native session, extensionId:",
-          options.extensionId,
-        );
-        let sessionResult: Awaited<ReturnType<typeof startNativeSession>>;
-        try {
-          sessionResult = await startNativeSession({
-            extensionId: options.extensionId,
-            nativeRuntime: options.nativeRuntime,
-            getProject: async () => ({
-              data: projectData,
-              enabledGroupIds,
-              ...(typeof project?.mockFileRoot === "string"
-                ? { fileRoot: project.mockFileRoot }
-                : {}),
-            }),
-            bodyMarkers:
-              options.chromeApi === undefined
-                ? undefined
-                : {
-                    api: options.chromeApi,
-                    runtimeStripPathAvailable:
-                      options.runtimeStripPathAvailable === true,
-                  },
-          });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "";
-          if (isNativeHostOriginForbiddenMessage(message)) {
-            nativePhase = "failed";
-            nativeSessionLive = false;
-            nativeRuntimeError = nativeHostOriginMismatchMessage(
-              options.extensionId,
-            );
-            return failure("extension.native-host-origin-forbidden", {
-              reason: nativeRuntimeError,
-            });
-          }
-          nativePhase = "failed";
-          nativeSessionLive = false;
-          nativeRuntimeError =
-            options.nativeRuntime.lastConnectError?.() ??
-            (error instanceof Error
-              ? error.message
-              : "The native runtime failed before it could start.");
-          return failure("extension.native-runtime-transition", {
-            reason: nativeRuntimeError,
-          });
-        }
-
-        console.log("[rogatio] session result:", JSON.stringify(sessionResult));
-        if (!sessionResult.ok) {
-          // Preserve the concrete adapter error for both the workspace and
-          // diagnostics modal while keeping the public diagnostic code stable.
-          nativePhase = "failed";
-          nativeSessionLive = false;
-          if (
-            sessionResult.reason === "extension.native-host-origin-forbidden"
-          ) {
-            nativeRuntimeError = nativeHostOriginMismatchMessage(
-              options.extensionId,
-            );
-            return failure("extension.native-host-origin-forbidden", {
-              reason: nativeRuntimeError,
-            });
-          }
-          nativeRuntimeError =
-            options.nativeRuntime.lastConnectError?.() ?? sessionResult.reason;
-          if (sessionResult.reason === "extension.native-host-missing")
-            return failure("extension.native-host-missing", {
-              reason: nativeRuntimeError,
-            });
-          if (sessionResult.reason === "extension.request-body-needs-trust")
-            return failure("extension.request-body-needs-trust", {
-              reason: nativeRuntimeError,
-            });
-          return failure("extension.native-runtime-transition", {
-            reason: nativeRuntimeError,
-          });
-        }
-
-        nativeSessionLive = true;
-        if (startGeneration !== nativeStartGeneration) {
-          await tearDownLiveNativeSession();
-          return state();
-        }
-        nativePhase = "started";
-        nativeRuntimeError = null;
-        ignoreHostMockFileErrors = false;
-        // DNR reconcile runs inside state() → projectState (full desired set).
-        return state();
+        return handleStartNativeRuntime();
       }
       if (request.command === "stop-native-runtime") {
+        nativeStartGeneration += 1;
         await tearDownLiveNativeSession();
         // DNR reconcile runs inside state() → projectState (full desired set).
         return state();
@@ -1480,10 +1572,20 @@ export function createExtensionApplication(
       const parsed = parseRequest(value);
       if (!parsed.ok) return { ok: false, diagnostic: parsed.diagnostic };
       try {
+        const command = parsed.value.command;
+        if (
+          command !== "start-native-runtime" &&
+          serializedNativeLifecycleCommands.has(command)
+        ) {
+          return await withNativeLifecycle(() => handleRequest(parsed.value));
+        }
         return await handleRequest(parsed.value);
       } catch {
         return failure("extension.storage-failed");
       }
+    },
+    whenNativeLifecycleIdle(): Promise<void> {
+      return nativeLifecycleMutex;
     },
   };
 }
