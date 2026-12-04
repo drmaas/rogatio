@@ -9,5 +9,6 @@ export function runtimeControlDisabled(phase: string | undefined): {
 } {
   const current = phase ?? "stopped";
   const running = current === "started" || current === "starting";
-  return { start: running, stop: !running };
+  const stop = running || current === "stop-failed";
+  return { start: running, stop: !stop };
 }

@@ -363,13 +363,14 @@ function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
       }
     },
     async stop(): Promise<{ state: NativeRuntimePhase | "unsupported" }> {
+      let stopFailed = false;
       try {
         if (pacInstalled) {
           await proxy.clearPac();
           pacInstalled = false;
         }
       } catch {
-        // Best-effort PAC clear.
+        stopFailed = true;
       }
       if (port) {
         try {
@@ -385,7 +386,7 @@ function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
       }
       connected = false;
       port = null;
-      return { state: "stopped" };
+      return { state: stopFailed ? "stop-failed" : "stopped" };
     },
     async status(): Promise<{ state: NativeRuntimePhase | "unsupported" }> {
       return { state: connected ? "started" : "stopped" };

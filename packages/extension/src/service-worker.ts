@@ -364,7 +364,7 @@ function operationStatuses(
           diagnostics: [extensionDiagnostic(fileDiagnostic)],
         };
       }
-      if (nativePhase === "failed") {
+      if (nativePhase === "failed" || nativePhase === "stop-failed") {
         return {
           groupId: status.groupId,
           ruleId: status.ruleId,
@@ -412,6 +412,10 @@ export function createExtensionApplication(
     ? "stopped"
     : "unsupported";
   let nativeRuntimeError: string | null = null;
+  /** Bumped on active-project mutations so in-flight starts abort after completion. */
+  let nativeStartGeneration = 0;
+  /** True after `startNativeSession` succeeds until teardown completes. */
+  let nativeSessionLive = false;
   let pendingProjectId: string | null = null;
   const mockFileErrors = new Map<string, string>();
   /** Save clears the overlay until the next host start or stop. */
@@ -437,12 +441,79 @@ export function createExtensionApplication(
     };
   }
 
+  type ActiveProjectNativeFingerprint = {
+    readonly projectId: string;
+    readonly revision: number;
+    readonly enabledGroupIds: readonly string[];
+  };
+
+  function enabledGroupIdsEqual(
+    left: readonly string[],
+    right: readonly string[],
+  ): boolean {
+    if (left.length !== right.length) return false;
+    const a = [...left].sort();
+    const b = [...right].sort();
+    for (let index = 0; index < a.length; index += 1) {
+      if (a[index] !== b[index]) return false;
+    }
+    return true;
+  }
+
+  async function fingerprintActiveProject(): Promise<ActiveProjectNativeFingerprint | null> {
+    const current = await repository.state();
+    if (!current.ok) return null;
+    const projectId = current.value.activeProjectId;
+    if (!projectId) return null;
+    const project = current.value.projects[projectId];
+    if (!project) return null;
+    return {
+      projectId,
+      revision: project.revision,
+      enabledGroupIds: project.enabledGroupIds,
+    };
+  }
+
+  function activeProjectNativeFingerprintChanged(
+    before: ActiveProjectNativeFingerprint,
+    after: ActiveProjectNativeFingerprint | null,
+  ): boolean {
+    if (after === null) return true;
+    if (before.projectId !== after.projectId) return true;
+    if (before.revision !== after.revision) return true;
+    return !enabledGroupIdsEqual(before.enabledGroupIds, after.enabledGroupIds);
+  }
+
+  /**
+   * After a storage mutation, tear down a live native session when the active
+   * project's revision or enablement changed. Also invalidates in-flight starts.
+   */
+  async function afterActiveProjectMutation(
+    before: ActiveProjectNativeFingerprint | null,
+    options?: { readonly clearMockOverlay?: boolean },
+  ): Promise<void> {
+    if (before === null) return;
+    const after = await fingerprintActiveProject();
+    if (!activeProjectNativeFingerprintChanged(before, after)) return;
+    nativeStartGeneration += 1;
+    if (options?.clearMockOverlay === true) {
+      ignoreHostMockFileErrors = true;
+      mockFileErrors.clear();
+    }
+    await tearDownLiveNativeSession();
+  }
+
   /** Immutable session: stop PAC, proxy listener, and response-body redirects. */
   async function tearDownLiveNativeSession(): Promise<void> {
-    if (nativePhase !== "started" || options.nativeRuntime === undefined) {
+    const needsTeardown =
+      nativeSessionLive ||
+      nativePhase === "started" ||
+      nativePhase === "starting" ||
+      nativePhase === "stop-failed";
+    if (!needsTeardown || options.nativeRuntime === undefined) {
       return;
     }
-    await stopNativeSession({
+    const result = await stopNativeSession({
       extensionId: options.extensionId ?? "",
       nativeRuntime: options.nativeRuntime,
       getProject: getActiveProjectForNativeSession,
@@ -455,6 +526,12 @@ export function createExtensionApplication(
                 options.runtimeStripPathAvailable === true,
             },
     });
+    nativeSessionLive = false;
+    if (!result.ok) {
+      nativePhase = "stop-failed";
+      nativeRuntimeError = result.reason;
+      return;
+    }
     nativePhase = "stopped";
     nativeRuntimeError = null;
     ignoreHostMockFileErrors = false;
@@ -943,13 +1020,14 @@ export function createExtensionApplication(
     if (request.command === "switch-project") {
       const projectId = stringValue(data.projectId) ?? pendingProjectId;
       if (!projectId) return failure("extension.invalid-message");
+      const before = await fingerprintActiveProject();
       const result = await repository.switchProject(projectId);
       if (!result.ok) {
         return result.kind === "conflict"
           ? conflict(result.current)
           : failure("extension.not-found");
       }
-      await tearDownLiveNativeSession();
+      await afterActiveProjectMutation(before);
       pendingProjectId = projectId;
       const projection = await projectState(result.value);
       return {
@@ -966,6 +1044,7 @@ export function createExtensionApplication(
       request.command === "create-project" ||
       request.command === "import-project"
     ) {
+      const before = await fingerprintActiveProject();
       const result =
         request.command === "create-project"
           ? await repository.createProject(data.data)
@@ -981,6 +1060,7 @@ export function createExtensionApplication(
           ? conflict(result.current)
           : failure("extension.storage-failed");
       }
+      await afterActiveProjectMutation(before, { clearMockOverlay: true });
       await state();
       return { ok: true, value: result.value };
     }
@@ -990,6 +1070,7 @@ export function createExtensionApplication(
       if (!projectId || typeof revision !== "number") {
         return failure("extension.invalid-message");
       }
+      const before = await fingerprintActiveProject();
       const result = await repository.saveProject(
         projectId,
         data.data,
@@ -1000,9 +1081,7 @@ export function createExtensionApplication(
           ? conflict(result.current)
           : failure("extension.storage-failed");
       }
-      await tearDownLiveNativeSession();
-      ignoreHostMockFileErrors = true;
-      mockFileErrors.clear();
+      await afterActiveProjectMutation(before, { clearMockOverlay: true });
       await state();
       return { ok: true, value: result.value };
     }
@@ -1075,6 +1154,7 @@ export function createExtensionApplication(
           });
         }
       }
+      const before = await fingerprintActiveProject();
       const result = await repository.setMockFileRoot(projectId, root);
       if (!result.ok) {
         if (result.kind === "conflict") return conflict(result.current);
@@ -1084,7 +1164,7 @@ export function createExtensionApplication(
           ? failure("extension.not-found")
           : failure("extension.invalid-message");
       }
-      await tearDownLiveNativeSession();
+      await afterActiveProjectMutation(before);
       await state();
       return { ok: true, value: result.value };
     }
@@ -1131,9 +1211,10 @@ export function createExtensionApplication(
       if (!projectId || data.confirm !== true) {
         return failure("extension.invalid-message");
       }
+      const before = await fingerprintActiveProject();
       const result = await repository.removeProject(projectId);
       if (!result.ok) return failure("extension.not-found");
-      await tearDownLiveNativeSession();
+      await afterActiveProjectMutation(before);
       await state();
       return { ok: true, value: result.value };
     }
@@ -1151,13 +1232,14 @@ export function createExtensionApplication(
       if (!projectId || !groupId || typeof data.enabled !== "boolean") {
         return failure("extension.invalid-message");
       }
+      const before = await fingerprintActiveProject();
       const result = await repository.setGroupEnabled(
         projectId,
         groupId,
         data.enabled,
       );
       if (!result.ok) return failure("extension.not-found");
-      await tearDownLiveNativeSession();
+      await afterActiveProjectMutation(before);
       // Unified install() replaces both Rogatio DNR bands (ADR 0009). Do not
       // pass a redirect/query-only subset here — that treats live headers as
       // orphans. projectState via state() installs the full desired set.
@@ -1210,6 +1292,10 @@ export function createExtensionApplication(
           console.log("[rogatio] compile failed");
           return failure("extension.storage-failed");
         }
+        nativeStartGeneration += 1;
+        const startGeneration = nativeStartGeneration;
+        nativePhase = "starting";
+        nativeRuntimeError = null;
         console.log(
           "[rogatio] starting native session, extensionId:",
           options.extensionId,
@@ -1239,6 +1325,7 @@ export function createExtensionApplication(
           const message = error instanceof Error ? error.message : "";
           if (isNativeHostOriginForbiddenMessage(message)) {
             nativePhase = "failed";
+            nativeSessionLive = false;
             nativeRuntimeError = nativeHostOriginMismatchMessage(
               options.extensionId,
             );
@@ -1247,6 +1334,7 @@ export function createExtensionApplication(
             });
           }
           nativePhase = "failed";
+          nativeSessionLive = false;
           nativeRuntimeError =
             options.nativeRuntime.lastConnectError?.() ??
             (error instanceof Error
@@ -1262,6 +1350,7 @@ export function createExtensionApplication(
           // Preserve the concrete adapter error for both the workspace and
           // diagnostics modal while keeping the public diagnostic code stable.
           nativePhase = "failed";
+          nativeSessionLive = false;
           if (
             sessionResult.reason === "extension.native-host-origin-forbidden"
           ) {
@@ -1287,6 +1376,11 @@ export function createExtensionApplication(
           });
         }
 
+        nativeSessionLive = true;
+        if (startGeneration !== nativeStartGeneration) {
+          await tearDownLiveNativeSession();
+          return state();
+        }
         nativePhase = "started";
         nativeRuntimeError = null;
         ignoreHostMockFileErrors = false;
@@ -1298,9 +1392,11 @@ export function createExtensionApplication(
         // DNR reconcile runs inside state() → projectState (full desired set).
         return state();
       }
-      const result = await options.nativeRuntime.status();
-      nativePhase = result.state;
-      if (nativePhase === "started") nativeRuntimeError = null;
+      if (nativePhase === "started") {
+        const result = await options.nativeRuntime.status();
+        nativePhase = result.state;
+        if (nativePhase === "started") nativeRuntimeError = null;
+      }
       return {
         ok: true,
         value: { nativeRuntimeState: { phase: nativePhase } },

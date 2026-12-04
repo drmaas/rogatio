@@ -259,6 +259,126 @@ describe("startNativeSession pacRoutes", () => {
     expect(start).toHaveBeenCalledOnce();
   });
 
+  it("does not install response-body redirects when the response-body group is disabled", async () => {
+    const added: Array<{
+      id: number;
+      action?: { type: string; redirect?: { url: string } };
+    }> = [];
+    const start = vi.fn(async (config: { contentListener: boolean }) => {
+      expect(config.contentListener).toBe(true);
+      return {
+        state: "started" as const,
+        proxy: { host: "127.0.0.1", port: 9, responseBodyToken: "bodytok" },
+      };
+    });
+    const mixedProject = {
+      version: 2,
+      name: "Mixed",
+      groups: [
+        {
+          id: "group-mock",
+          name: "Mock group",
+          rules: [
+            {
+              id: "rule-mock",
+              name: "Mock",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^https://example\\.com/",
+              },
+              resourceTypes: ["main_frame"],
+              priority: 1,
+              type: "mock",
+              mock: { status: 200, body: "" },
+            },
+          ],
+        },
+        {
+          id: "group-response",
+          name: "Response group",
+          rules: [
+            {
+              id: "rule-response",
+              name: "Rewrite",
+              source: {
+                key: "host",
+                operator: "regex",
+                value: "^example\\.com$",
+              },
+              resourceTypes: ["main_frame"],
+              priority: 1,
+              type: "response-body",
+              responseBody: {
+                replacements: [{ pattern: "old", replacement: "new" }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const result = await startNativeSession({
+      extensionId: "ext",
+      nativeRuntime: {
+        start,
+        stop: async () => ({ state: "stopped" }),
+        status: async () => ({ state: "stopped" }),
+        sendPolicy: async () => undefined,
+        send: async (envelope) => {
+          if (envelope.type === "mock.connect") {
+            return {
+              protocol: "v1",
+              type: "mock.connect",
+              timestamp: Date.now(),
+              metadata: { mocks: [{ ruleId: "rule-mock", token: "abc" }] },
+            };
+          }
+          return {
+            protocol: "v1",
+            type: envelope.type,
+            timestamp: Date.now(),
+            metadata: { ok: true, presetDigest: "sha256:abc" },
+          };
+        },
+      },
+      getProject: async () => ({
+        data: mixedProject,
+        enabledGroupIds: ["group-mock"],
+      }),
+      bodyMarkers: {
+        api: {
+          storage: {
+            local: {
+              get: async () => ({}),
+              set: async () => undefined,
+            },
+          },
+          declarativeNetRequest: {
+            getSessionRules: async () => [],
+            updateSessionRules: async (payload: {
+              addRules?: Array<{
+                id: number;
+                action?: { type: string; redirect?: { url: string } };
+              }>;
+            }) => {
+              added.push(...(payload.addRules ?? []));
+            },
+          },
+        } as never,
+        runtimeStripPathAvailable: false,
+      },
+    });
+    expect(result.ok).toBe(true);
+    const bodyRedirects = added.filter((rule) =>
+      rule.action?.redirect?.url?.includes("/.rogatio/body/"),
+    );
+    expect(bodyRedirects).toEqual([]);
+    expect(added.map((rule) => rule.action?.type).sort()).toEqual([
+      "allow",
+      "redirect",
+    ]);
+  });
+
   it("starts the listener for an enabled mock and installs one redirect plus the guard", async () => {
     const added: Array<{ id: number; action?: { type: string } }> = [];
     const start = vi.fn(

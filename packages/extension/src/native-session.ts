@@ -536,12 +536,39 @@ export async function startNativeSession(
 export async function stopNativeSession(
   options: NativeSessionOptions,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const failures: string[] = [];
   if (options.bodyMarkers !== undefined) {
-    await clearMockRedirects(options.bodyMarkers.api);
-    await removeResponseBodyRedirects(options.bodyMarkers.api);
+    try {
+      await clearMockRedirects(options.bodyMarkers.api);
+    } catch (error) {
+      failures.push(
+        error instanceof Error ? error.message : "mock-redirect-clear-failed",
+      );
+    }
+    try {
+      await removeResponseBodyRedirects(options.bodyMarkers.api);
+    } catch (error) {
+      failures.push(
+        error instanceof Error
+          ? error.message
+          : "response-body-redirect-clear-failed",
+      );
+    }
   }
-  await rollbackBodyMarkers(options.bodyMarkers);
-  await options.nativeRuntime.stop();
+  try {
+    await rollbackBodyMarkers(options.bodyMarkers);
+  } catch (error) {
+    failures.push(
+      error instanceof Error ? error.message : "body-marker-rollback-failed",
+    );
+  }
+  const stopResult = await options.nativeRuntime.stop();
+  if (stopResult.state === "stop-failed") {
+    failures.push("native-runtime-stop-failed");
+  }
+  if (failures.length > 0) {
+    return { ok: false, reason: failures.join("; ") };
+  }
   return { ok: true };
 }
 

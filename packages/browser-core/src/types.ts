@@ -107,4 +107,9 @@ export type EnvelopeMigrationResult =
   | { readonly ok: true; readonly envelope: StoredEnvelope }
   | { readonly ok: false; readonly diagnostic: CoreDiagnostic };
 
-export type NativeRuntimePhase = "stopped" | "starting" | "started" | "failed";
+export type NativeRuntimePhase =
+  | "stopped"
+  | "starting"
+  | "started"
+  | "failed"
+  | "stop-failed";

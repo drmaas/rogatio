@@ -141,15 +141,19 @@ export async function removeMockRedirects(api: ChromeApi): Promise<void> {
   let live: Array<{ id: number }>;
   try {
     live = await dnr.getSessionRules();
-  } catch {
-    return;
+  } catch (error) {
+    throw error instanceof Error
+      ? error
+      : new Error("mock-redirect-list-failed");
   }
   if (!Array.isArray(live)) return;
   const removeRuleIds = live.map((rule) => rule.id).filter(isMockRedirectId);
   if (removeRuleIds.length === 0) return;
   try {
     await dnr.updateSessionRules({ removeRuleIds, addRules: [] });
-  } catch {
-    // Best-effort clear on stop.
+  } catch (error) {
+    throw error instanceof Error
+      ? error
+      : new Error("mock-redirect-clear-failed");
   }
 }

@@ -44,6 +44,8 @@ export function resolveRuntimeStatusText(phase: string | undefined): string {
       return "running";
     case "failed":
       return "failed to start";
+    case "stop-failed":
+      return "failed to stop";
     case "unsupported":
       return "unavailable on this platform";
     case "error":
@@ -59,7 +61,8 @@ export function resolveRuntimeTone(
 ): "ok" | "error" | "warn" | "muted" {
   const current = phase ?? "stopped";
   if (current === "started") return "ok";
-  if (current === "failed" || current === "error") return "error";
+  if (current === "failed" || current === "stop-failed" || current === "error")
+    return "error";
   if (current === "starting") return "warn";
   return "muted";
 }
@@ -71,7 +74,7 @@ export function resolveRuntimeTone(
 export function resolveRuntimeStatusClass(phase: string | undefined): string {
   const current = phase ?? "stopped";
   if (current === "started") return "rogatio-runtime-running";
-  if (current === "failed" || current === "error")
+  if (current === "failed" || current === "stop-failed" || current === "error")
     return "rogatio-runtime-failed";
   if (current === "starting") return "rogatio-runtime-starting";
   return "rogatio-runtime-idle";
