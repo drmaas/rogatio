@@ -137,6 +137,23 @@ describe("proxy-steering", () => {
     ).toBe(true);
   });
 
+  describe("http prefix steer host guard", () => {
+    const ops = [requestBodyOp("^http://example\\.com/")];
+
+    it("denies absolute HTTP when the URL shares a prefix but the host differs", () => {
+      expect(
+        policyAllowsAbsoluteHttp(ops, "http://example.com/path", "example.com"),
+      ).toBe(true);
+      expect(
+        policyAllowsAbsoluteHttp(
+          ops,
+          "http://example.com.evil.test/path",
+          "example.com.evil.test",
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe("literal hostname PAC routes", () => {
     const ops = [
       requestBodyHostOp("^example\\.com$"),
