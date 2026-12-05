@@ -1590,6 +1590,28 @@ describe("intercept proxy loopback host", () => {
     expect(dialed).toEqual([]);
   });
 
+  it("rejects CONNECT on port 443 when only cleartext request-body steering exists", async () => {
+    const dialed: Array<{ port: number; address: string }> = [];
+    const steer = steerPolicyFromRules([fixtureHttpSteerRule()]);
+    proxy = await startInterceptProxy({
+      policy: {
+        project: steer.project,
+        operations: steer.operations,
+      },
+      resolver: publicResolver(),
+      dial: (port, address) => {
+        dialed.push({ port, address });
+        throw new Error("dialed");
+      },
+    });
+    const connectStatus = await rawStatus(
+      proxy.endpoint.port,
+      "CONNECT fixture.example:443 HTTP/1.1\r\nHost: fixture.example:443\r\n\r\n",
+    );
+    expect(connectStatus).toBe(403);
+    expect(dialed).toEqual([]);
+  });
+
   it("rejects unsteered absolute-form HTTP and CONNECT with an active steer policy", async () => {
     const up = await listen((req, res) => {
       res.writeHead(200, { "content-type": "text/plain" });
