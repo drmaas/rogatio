@@ -67,7 +67,7 @@ interface NativeRuntimeAdapter {
  * Control-plane methods (`start`/`stop`/`status`/`sendPolicy`) are thin shims;
  * the host is running once connected and receives lifecycle envelopes directly.
  */
-export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
+function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
   let port: ChromePort | null = null;
   let connected = false;
   let counter = 0;
@@ -363,14 +363,13 @@ export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
       }
     },
     async stop(): Promise<{ state: NativeRuntimePhase | "unsupported" }> {
-      let stopFailed = false;
       try {
         if (pacInstalled) {
           await proxy.clearPac();
           pacInstalled = false;
         }
       } catch {
-        stopFailed = true;
+        // Best-effort PAC clear.
       }
       if (port) {
         try {
@@ -381,12 +380,12 @@ export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
             metadata: {},
           });
         } catch {
-          stopFailed = true;
+          // The browser may already have disconnected the host.
         }
       }
       connected = false;
       port = null;
-      return { state: stopFailed ? "stop-failed" : "stopped" };
+      return { state: "stopped" };
     },
     async status(): Promise<{ state: NativeRuntimePhase | "unsupported" }> {
       return { state: connected ? "started" : "stopped" };

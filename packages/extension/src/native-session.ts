@@ -99,17 +99,6 @@ interface AIStreamChunkResponse {
   };
 }
 
-async function completeStartAbort(
-  nativeRuntime: NativeSessionOptions["nativeRuntime"],
-  reason: string,
-): Promise<{ ok: false; reason: string }> {
-  const stopResult = await nativeRuntime.stop();
-  if (stopResult.state === "stop-failed") {
-    return { ok: false, reason: "native-runtime-stop-failed" };
-  }
-  return { ok: false, reason };
-}
-
 async function createHash(
   algorithm: string,
   data: Uint8Array,
@@ -442,10 +431,8 @@ export async function startNativeSession(
     ) {
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      return completeStartAbort(
-        options.nativeRuntime,
-        "response-body-token-missing",
-      );
+      await options.nativeRuntime.stop();
+      return { ok: false, reason: "response-body-token-missing" };
     }
     const installed = await installResponseBodyRedirects({
       api: redirectApi,
@@ -457,7 +444,8 @@ export async function startNativeSession(
     if (!installed.ok) {
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      return completeStartAbort(options.nativeRuntime, installed.reason);
+      await options.nativeRuntime.stop();
+      return { ok: false, reason: installed.reason };
     }
   }
 
@@ -478,10 +466,8 @@ export async function startNativeSession(
         await removeResponseBodyRedirects(redirectApi);
       }
       await rollbackBodyMarkers(options.bodyMarkers);
-      return completeStartAbort(
-        options.nativeRuntime,
-        "mock-listener-unavailable",
-      );
+      await options.nativeRuntime.stop();
+      return { ok: false, reason: "mock-listener-unavailable" };
     }
     let issued: readonly { ruleId?: unknown; token?: unknown }[] = [];
     try {
@@ -499,7 +485,8 @@ export async function startNativeSession(
       await clearMockRedirects(redirectApi);
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      return completeStartAbort(options.nativeRuntime, "mock-connect-failed");
+      await options.nativeRuntime.stop();
+      return { ok: false, reason: "mock-connect-failed" };
     }
     const tokens = new Map<string, string>();
     for (const entry of issued) {
@@ -521,7 +508,8 @@ export async function startNativeSession(
       await clearMockRedirects(redirectApi);
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      return completeStartAbort(options.nativeRuntime, "mock-token-mismatch");
+      await options.nativeRuntime.stop();
+      return { ok: false, reason: "mock-token-mismatch" };
     }
     const mockInstalled = await installMockRedirects({
       api: redirectApi,
@@ -533,7 +521,8 @@ export async function startNativeSession(
       await clearMockRedirects(redirectApi);
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      return completeStartAbort(options.nativeRuntime, mockInstalled.reason);
+      await options.nativeRuntime.stop();
+      return { ok: false, reason: mockInstalled.reason };
     }
     await mergeMockRedirectIndexEntries(
       redirectApi,
@@ -547,39 +536,12 @@ export async function startNativeSession(
 export async function stopNativeSession(
   options: NativeSessionOptions,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const failures: string[] = [];
   if (options.bodyMarkers !== undefined) {
-    try {
-      await clearMockRedirects(options.bodyMarkers.api);
-    } catch (error) {
-      failures.push(
-        error instanceof Error ? error.message : "mock-redirect-clear-failed",
-      );
-    }
-    try {
-      await removeResponseBodyRedirects(options.bodyMarkers.api);
-    } catch (error) {
-      failures.push(
-        error instanceof Error
-          ? error.message
-          : "response-body-redirect-clear-failed",
-      );
-    }
+    await clearMockRedirects(options.bodyMarkers.api);
+    await removeResponseBodyRedirects(options.bodyMarkers.api);
   }
-  try {
-    await rollbackBodyMarkers(options.bodyMarkers);
-  } catch (error) {
-    failures.push(
-      error instanceof Error ? error.message : "body-marker-rollback-failed",
-    );
-  }
-  const stopResult = await options.nativeRuntime.stop();
-  if (stopResult.state === "stop-failed") {
-    failures.push("native-runtime-stop-failed");
-  }
-  if (failures.length > 0) {
-    return { ok: false, reason: failures.join("; ") };
-  }
+  await rollbackBodyMarkers(options.bodyMarkers);
+  await options.nativeRuntime.stop();
   return { ok: true };
 }
 

@@ -17,9 +17,6 @@
     "test": "vitest run --config vitest.config.ts",
     "build": "node ../../scripts/build.ts"
   },
-  "devDependencies": {
-    "@rogatio/runtime": "workspace:*"
-  },
   "dependencies": {
     "@rogatio/browser-core": "workspace:*",
     "@rogatio/compiler": "workspace:*",

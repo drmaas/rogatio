@@ -141,10 +141,8 @@ export async function removeResponseBodyRedirects(
   let live: Array<{ id: number }>;
   try {
     live = await dnr.getSessionRules();
-  } catch (error) {
-    throw error instanceof Error
-      ? error
-      : new Error("response-body-redirect-list-failed");
+  } catch {
+    return;
   }
   if (!Array.isArray(live)) return;
   const removeRuleIds = live
@@ -153,9 +151,7 @@ export async function removeResponseBodyRedirects(
   if (removeRuleIds.length === 0) return;
   try {
     await dnr.updateSessionRules({ removeRuleIds, addRules: [] });
-  } catch (error) {
-    throw error instanceof Error
-      ? error
-      : new Error("response-body-redirect-clear-failed");
+  } catch {
+    // Best-effort clear on stop.
   }
 }

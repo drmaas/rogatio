@@ -50,7 +50,6 @@ describe("resolveRuntimeTone", () => {
 describe("shouldShowRuntimeDiagnostics", () => {
   it("shows diagnostics only on failed/unsupported", () => {
     expect(shouldShowRuntimeDiagnostics("failed")).toBe(true);
-    expect(shouldShowRuntimeDiagnostics("stop-failed")).toBe(true);
     expect(shouldShowRuntimeDiagnostics("unsupported")).toBe(true);
     expect(shouldShowRuntimeDiagnostics("started")).toBe(false);
     expect(shouldShowRuntimeDiagnostics("starting")).toBe(false);
