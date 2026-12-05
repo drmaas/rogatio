@@ -397,6 +397,112 @@ describe("startNativeSession pacRoutes", () => {
     });
   });
 
+  it("installs response-body redirects only for enabled groups", async () => {
+    const token = "cd".repeat(32);
+    const added: Array<{ condition?: { regexFilter?: string } }> = [];
+    const mixedResponseProject = {
+      version: 2,
+      name: "Mixed response bodies",
+      groups: [
+        {
+          id: "group-on",
+          name: "On",
+          rules: [
+            {
+              id: "rule-on",
+              name: "On response",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^https://enabled\\.example/page$",
+              },
+              resourceTypes: ["main_frame"],
+              priority: 10,
+              type: "response-body",
+              responseBody: {
+                replacements: [{ pattern: "old", replacement: "new" }],
+              },
+            },
+          ],
+        },
+        {
+          id: "group-off",
+          name: "Off",
+          rules: [
+            {
+              id: "rule-off",
+              name: "Off response",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^https://disabled\\.example/page$",
+              },
+              resourceTypes: ["main_frame"],
+              priority: 10,
+              type: "response-body",
+              responseBody: {
+                replacements: [{ pattern: "old", replacement: "new" }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const result = await startNativeSession({
+      extensionId: "ext",
+      nativeRuntime: {
+        start: async (config: { contentListener: boolean }) => {
+          expect(config.contentListener).toBe(true);
+          return {
+            state: "started" as const,
+            proxy: { host: "127.0.0.1", port: 9, responseBodyToken: token },
+          };
+        },
+        stop: async () => ({ state: "stopped" }),
+        status: async () => ({ state: "stopped" }),
+        sendPolicy: async () => undefined,
+        send: async (envelope) => ({
+          protocol: "v1",
+          type: envelope.type,
+          timestamp: Date.now(),
+          metadata: { ok: true, presetDigest: "sha256:abc" },
+        }),
+      },
+      getProject: async () => ({
+        data: mixedResponseProject,
+        enabledGroupIds: ["group-on"],
+      }),
+      bodyMarkers: {
+        api: {
+          storage: {
+            local: {
+              get: async () => ({}),
+              set: async () => undefined,
+            },
+          },
+          declarativeNetRequest: {
+            getSessionRules: async () => [],
+            updateSessionRules: async (payload: {
+              addRules?: Array<{ condition?: { regexFilter?: string } }>;
+            }) => {
+              added.push(...(payload.addRules ?? []));
+            },
+          },
+        } as never,
+        runtimeStripPathAvailable: false,
+      },
+    });
+    expect(result.ok).toBe(true);
+    const filters = added
+      .map((rule) => rule.condition?.regexFilter)
+      .filter((value): value is string => value !== undefined);
+    expect(filters).toHaveLength(1);
+    expect(filters[0]).toContain("enabled\\.example");
+    expect(filters.some((value) => value.includes("disabled\\.example"))).toBe(
+      false,
+    );
+  });
+
   it("puts the listener token on each response-body redirect", async () => {
     const token = "ab".repeat(32);
     const added: Array<{

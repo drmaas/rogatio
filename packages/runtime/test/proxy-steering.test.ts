@@ -19,6 +19,18 @@ function requestBodyOp(urlRegex: string): RogatioOperation {
   } as RogatioOperation;
 }
 
+function requestBodyHostOp(hostRegex: string): RogatioOperation {
+  return {
+    kind: "request-body",
+    ruleId: `rule-host-${hostRegex}`,
+    matcher: {
+      source: { key: "host", operator: "regex", value: hostRegex },
+      priority: 1,
+    },
+    requestBody: { mode: "replace", body: "{}" },
+  } as RogatioOperation;
+}
+
 describe("proxy-steering", () => {
   it("compiles host steer fixtures used by intercept-proxy tests", () => {
     const project: RogatioProject = {
@@ -123,5 +135,106 @@ describe("proxy-steering", () => {
         ["g-off"],
       ),
     ).toBe(true);
+  });
+
+  describe("http prefix steer host guard", () => {
+    const ops = [requestBodyOp("^http://example\\.com/")];
+
+    it("denies absolute HTTP when the URL shares a prefix but the host differs", () => {
+      expect(
+        policyAllowsAbsoluteHttp(ops, "http://example.com/path", "example.com"),
+      ).toBe(true);
+      expect(
+        policyAllowsAbsoluteHttp(
+          ops,
+          "http://example.com.evil.test/path",
+          "example.com.evil.test",
+        ),
+      ).toBe(false);
+    });
+  });
+
+  describe("literal hostname PAC routes", () => {
+    const ops = [
+      requestBodyHostOp("^example\\.com$"),
+      requestBodyOp("^https://example\\.com/"),
+    ];
+
+    it("authorizes only the pinned hostname and rejects lookalikes", () => {
+      expect(
+        policyAllowsAbsoluteHttp(ops, "http://example.com/path", "example.com"),
+      ).toBe(true);
+      expect(policyAllowsConnect(ops, "example.com", 443)).toBe(true);
+
+      expect(
+        policyAllowsAbsoluteHttp(
+          ops,
+          "http://sub.example.com/path",
+          "sub.example.com",
+        ),
+      ).toBe(false);
+      expect(policyAllowsConnect(ops, "sub.example.com", 443)).toBe(false);
+      expect(
+        policyAllowsAbsoluteHttp(
+          ops,
+          "http://badexample.com/path",
+          "badexample.com",
+        ),
+      ).toBe(false);
+      expect(policyAllowsConnect(ops, "badexample.com", 443)).toBe(false);
+      expect(
+        policyAllowsAbsoluteHttp(
+          ops,
+          "http://example.com.evil.test/path",
+          "example.com.evil.test",
+        ),
+      ).toBe(false);
+      expect(policyAllowsConnect(ops, "example.com.evil.test", 443)).toBe(
+        false,
+      );
+    });
+
+    it("authorizes a subdomain host when the rule pins that host", () => {
+      const subdomainOps = [requestBodyHostOp("^sub\\.example\\.com$")];
+      expect(
+        policyAllowsAbsoluteHttp(
+          subdomainOps,
+          "http://sub.example.com/api",
+          "sub.example.com",
+        ),
+      ).toBe(true);
+      expect(policyAllowsConnect(subdomainOps, "sub.example.com", 443)).toBe(
+        true,
+      );
+      expect(
+        policyAllowsAbsoluteHttp(
+          subdomainOps,
+          "http://example.com/api",
+          "example.com",
+        ),
+      ).toBe(false);
+    });
+  });
+
+  it("allows CONNECT only for https-steered hosts", () => {
+    const httpSteer = [requestBodyOp("^http://allowed\\.example/")];
+    expect(
+      policyAllowsAbsoluteHttp(
+        httpSteer,
+        "http://allowed.example/pinned",
+        "allowed.example",
+      ),
+    ).toBe(true);
+    expect(policyAllowsConnect(httpSteer, "allowed.example", 443)).toBe(false);
+
+    const httpsSteer = [requestBodyOp("^https://allowed\\.example/")];
+    expect(policyAllowsConnect(httpsSteer, "allowed.example", 443)).toBe(true);
+    expect(
+      policyAllowsAbsoluteHttp(
+        httpsSteer,
+        "https://allowed.example/pinned",
+        "allowed.example",
+      ),
+    ).toBe(false);
   });
 });
