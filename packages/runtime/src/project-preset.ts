@@ -1,6 +1,19 @@
 import type { MatcherOperation, RogatioOperation } from "@rogatio/compiler";
 import type { RuntimeMockConfig } from "./types.js";
 
+/**
+ * Operations in enabled groups only. When `enabledGroupIds` is omitted, every
+ * operation is included (same semantics as `parseEnabledGroupIds`).
+ */
+export function operationsInEnabledGroups(
+  operations: readonly RogatioOperation[],
+  enabledGroupIds: readonly string[] | undefined,
+): readonly RogatioOperation[] {
+  if (enabledGroupIds === undefined) return operations;
+  const enabled = new Set(enabledGroupIds);
+  return operations.filter((operation) => enabled.has(operation.groupId));
+}
+
 /** Every compiled operation keeps a matcher so the preset can still select it. */
 export function matchersFromOperations(
   operations: readonly RogatioOperation[],

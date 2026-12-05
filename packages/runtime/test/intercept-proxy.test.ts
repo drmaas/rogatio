@@ -73,14 +73,21 @@ function buildProject(
         id: "g1",
         name: "group",
         rules: rules.map((rule) => {
-          const { urlRegex, origins: _origins, ...rest } = rule;
+          const {
+            urlRegex,
+            origins: _origins,
+            source: explicitSource,
+            ...rest
+          } = rule;
           return {
             ...rest,
-            source: {
-              key: "url",
-              operator: "regex",
-              value: urlRegex as string,
-            },
+            source:
+              explicitSource ??
+              ({
+                key: "url",
+                operator: "regex",
+                value: urlRegex as string,
+              } as RogatioProject["groups"][0]["rules"][0]["source"]),
           };
         }) as RogatioProject["groups"][0]["rules"],
       },
@@ -92,6 +99,106 @@ function compileOps(project: RogatioProject): readonly RogatioOperation[] {
   const result = compileProject(project);
   if (!result.ok) throw new Error("compile failed");
   return result.operations;
+}
+
+/** Installs PAC steering for cleartext `fixture.example` (response-body tests). */
+function fixtureHttpSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-fixture-http",
+    name: "steer-fixture-http",
+    urlRegex: "^http://fixture\\.example/submit$",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function fixtureHttpsSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-fixture-https",
+    name: "steer-fixture-https",
+    urlRegex: "^https://fixture\\.example/submit$",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function loopbackHttpSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-loopback-http",
+    name: "steer-loopback-http",
+    urlRegex: "^http://127\\.0\\.0\\.1/ping$",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function steerPolicyFromRules(rules: Array<Record<string, unknown>>): {
+  project: RogatioProject;
+  operations: readonly RogatioOperation[];
+} {
+  const project = buildProject("http://unused.test", rules);
+  return { project, operations: compileOps(project) };
+}
+
+/** PAC steering for cleartext and TLS `steered.example` (resolver pin tests). */
+function steeredHostHttpSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-steered-http",
+    name: "steer-steered-http",
+    urlRegex: "^http://steered\\.example/",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function steeredHostHttpsSteerRule(): Record<string, unknown> {
+  return {
+    id: "steer-steered-https",
+    name: "steer-steered-https",
+    urlRegex: "^https://steered\\.example/",
+    origins: [],
+    resourceTypes: ["xmlhttprequest"],
+    priority: 1,
+    method: "POST",
+    type: "request-body",
+    requestBody: { mode: "replace", body: '{"steer":true}' },
+  };
+}
+
+function steeredHostSteerPolicy(): {
+  project: RogatioProject;
+  operations: readonly RogatioOperation[];
+} {
+  return steerPolicyFromRules([
+    steeredHostHttpSteerRule(),
+    steeredHostHttpsSteerRule(),
+  ]);
+}
+
+function fixtureSteerPolicy(): {
+  project: RogatioProject;
+  operations: readonly RogatioOperation[];
+} {
+  return steerPolicyFromRules([
+    fixtureHttpSteerRule(),
+    fixtureHttpsSteerRule(),
+  ]);
 }
 
 const PUBLIC_ADDRESS = "1.2.3.4";
@@ -243,6 +350,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -322,6 +430,17 @@ describe("intercept-proxy data path", () => {
     upstream = up.server;
     const project = buildProject(up.origin, [
       {
+        id: "steer-example-http",
+        name: "steer-example-http",
+        urlRegex: "^http://example\\.com/steer$",
+        origins: [],
+        resourceTypes: ["xmlhttprequest"],
+        priority: 1,
+        method: "POST",
+        type: "request-body",
+        requestBody: { mode: "replace", body: '{"steer":true}' },
+      },
+      {
         id: "r-slow",
         name: "slow",
         urlRegex: "^http://example\\.com/(a|aa)+$",
@@ -357,6 +476,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -386,8 +506,12 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const dialed: Array<{ port: number; address: string }> = [];
+    const steer = steerPolicyFromRules([fixtureHttpsSteerRule()]);
     proxy = await startInterceptProxy({
-      policy: null,
+      policy: {
+        project: steer.project,
+        operations: steer.operations,
+      },
       resolver: publicResolver(),
       dial: (port, address) => {
         dialed.push({ port, address });
@@ -443,6 +567,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -472,6 +597,7 @@ describe("intercept-proxy data path", () => {
     });
     upstream = up.server;
     const project = buildProject(up.origin, [
+      fixtureHttpSteerRule(),
       {
         id: "r-resp",
         name: "resp",
@@ -784,7 +910,12 @@ describe("intercept-proxy upstream targets", () => {
     "does not open a socket for HTTP when the name resolves only to %s",
     async (address) => {
       const dialed: string[] = [];
+      const steer = steeredHostSteerPolicy();
       proxy = await startInterceptProxy({
+        policy: {
+          project: steer.project,
+          operations: steer.operations,
+        },
         resolver: {
           async lookup() {
             return [{ address, family: 4 }];
@@ -808,7 +939,12 @@ describe("intercept-proxy upstream targets", () => {
     "does not open a socket for CONNECT when the name resolves only to %s",
     async (address) => {
       const dialed: string[] = [];
+      const steer = steeredHostSteerPolicy();
       proxy = await startInterceptProxy({
+        policy: {
+          project: steer.project,
+          operations: steer.operations,
+        },
         resolver: {
           async lookup() {
             return [{ address, family: 4 }];
@@ -834,7 +970,12 @@ describe("intercept-proxy upstream targets", () => {
     upstream = up.server;
     const dialed: Array<{ port: number; address: string }> = [];
     const lookedUp: string[] = [];
+    const steer = steerPolicyFromRules([fixtureHttpSteerRule()]);
     proxy = await startInterceptProxy({
+      policy: {
+        project: steer.project,
+        operations: steer.operations,
+      },
       resolver: {
         async lookup(hostname) {
           lookedUp.push(hostname);
@@ -888,15 +1029,14 @@ describe("intercept-proxy upstream targets", () => {
     });
     upstream = up.server;
     const dialed: Array<{ port: number; address: string }> = [];
+    const localSteer = steerPolicyFromRules([loopbackHttpSteerRule()]);
     proxy = await startInterceptProxy({
       policy: {
         project: {
-          version: 2,
-          name: "local",
-          groups: [],
+          ...localSteer.project,
           requestBodyPolicy: { localOrigins: ["http://127.0.0.1"] },
         },
-        operations: [],
+        operations: localSteer.operations,
         localOrigins: ["http://127.0.0.1"],
       },
       resolver: {
@@ -1427,14 +1567,114 @@ describe("intercept proxy loopback host", () => {
     expect(dialed).toEqual([]);
   });
 
-  it("still proxies absolute-form HTTP and CONNECT to another authority", async () => {
+  it("rejects unsteered absolute-form HTTP and CONNECT when policy is null", async () => {
+    const dialed: Array<{ port: number; address: string }> = [];
+    proxy = await startInterceptProxy({
+      resolver: publicResolver(),
+      dial: (port, address) => {
+        dialed.push({ port, address });
+        throw new Error("dialed");
+      },
+    });
+    const port = proxy.endpoint.port;
+    const http = await rawFetch(
+      port,
+      httpRequestText(`GET ${FIXTURE_ORIGIN}/data HTTP/1.1`, "fixture.example"),
+    );
+    expect(http.status).toBe(403);
+    const connectStatus = await rawStatus(
+      port,
+      "CONNECT fixture.example:443 HTTP/1.1\r\nHost: fixture.example:443\r\n\r\n",
+    );
+    expect(connectStatus).toBe(403);
+    expect(dialed).toEqual([]);
+  });
+
+  it("rejects unsteered absolute-form HTTP and CONNECT with an active steer policy", async () => {
     const up = await listen((req, res) => {
       res.writeHead(200, { "content-type": "text/plain" });
       res.end(req.url === "/" ? "tunneled" : "proxied");
     });
     upstream = up.server;
     const dialed: Array<{ port: number; address: string }> = [];
+    const steer = fixtureSteerPolicy();
     proxy = await startInterceptProxy({
+      policy: {
+        project: steer.project,
+        operations: steer.operations,
+      },
+      resolver: publicResolver(),
+      dial: (port, address) => {
+        dialed.push({ port, address });
+        return connect(up.port, "127.0.0.1");
+      },
+    });
+    const port = proxy.endpoint.port;
+    const unsteeredHttp = await rawFetch(
+      port,
+      httpRequestText(
+        `GET http://other.example/data HTTP/1.1`,
+        "other.example",
+      ),
+    );
+    expect(unsteeredHttp.status).toBe(403);
+    const unsteeredConnect = await rawStatus(
+      port,
+      "CONNECT other.example:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n",
+    );
+    expect(unsteeredConnect).toBe(403);
+    expect(dialed).toEqual([]);
+
+    const steered = await rawFetch(
+      port,
+      httpRequestText(
+        `GET ${FIXTURE_ORIGIN}/pinned HTTP/1.1`,
+        "fixture.example",
+      ),
+    );
+    expect(steered.status).toBe(200);
+    expect(steered.body).toBe("proxied");
+    expect(dialed).toEqual([{ port: 80, address: PUBLIC_ADDRESS }]);
+  });
+
+  it("does not dial disabled-group request-body steering hosts", async () => {
+    const up = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("forwarded");
+    });
+    upstream = up.server;
+    const dialed: Array<{ port: number; address: string }> = [];
+    const project = buildProject("http://unused.test", [
+      {
+        id: "steer-disabled-http",
+        name: "steer-disabled-http",
+        urlRegex: "^http://disabled\\.example/",
+        origins: [],
+        resourceTypes: ["xmlhttprequest"],
+        priority: 1,
+        method: "POST",
+        type: "request-body",
+        requestBody: { mode: "replace", body: '{"steer":true}' },
+      },
+      {
+        id: "steer-disabled-https",
+        name: "steer-disabled-https",
+        urlRegex: "^https://disabled\\.example/",
+        origins: [],
+        resourceTypes: ["xmlhttprequest"],
+        priority: 1,
+        method: "POST",
+        type: "request-body",
+        requestBody: { mode: "replace", body: '{"steer":true}' },
+      },
+    ]);
+    const operations = compileOps(project);
+    proxy = await startInterceptProxy({
+      policy: {
+        project,
+        operations,
+        enabledGroupIds: [],
+      },
       resolver: publicResolver(),
       dial: (port, address) => {
         dialed.push({ port, address });
@@ -1444,19 +1684,34 @@ describe("intercept proxy loopback host", () => {
     const port = proxy.endpoint.port;
     const http = await rawFetch(
       port,
-      httpRequestText(`GET ${FIXTURE_ORIGIN}/data HTTP/1.1`, "fixture.example"),
+      httpRequestText(
+        "GET http://disabled.example/secret HTTP/1.1",
+        "disabled.example",
+      ),
     );
-    expect(http.status).toBe(200);
-    expect(http.body).toBe("proxied");
+    expect(http.status).toBe(403);
     const connectStatus = await rawStatus(
       port,
-      "CONNECT fixture.example:443 HTTP/1.1\r\nHost: fixture.example:443\r\n\r\n",
+      "CONNECT disabled.example:443 HTTP/1.1\r\nHost: disabled.example:443\r\n\r\n",
     );
-    expect(connectStatus).toBe(200);
-    expect(dialed).toEqual([
-      { port: 80, address: PUBLIC_ADDRESS },
-      { port: 443, address: PUBLIC_ADDRESS },
-    ]);
+    expect(connectStatus).toBe(403);
+    expect(dialed).toEqual([]);
+
+    proxy.setPolicy({
+      project,
+      operations,
+      enabledGroupIds: ["g1"],
+    });
+    const steered = await rawFetch(
+      port,
+      httpRequestText(
+        "GET http://disabled.example/secret HTTP/1.1",
+        "disabled.example",
+      ),
+    );
+    expect(steered.status).toBe(200);
+    expect(steered.body).toBe("forwarded");
+    expect(dialed).toEqual([{ port: 80, address: PUBLIC_ADDRESS }]);
   });
 
   it("does not use Origin or Referer as the request-body initiator", async () => {
@@ -1561,6 +1816,151 @@ describe("intercept proxy loopback host", () => {
       url: `${FIXTURE_ORIGIN}/page`,
     });
     spy.mockRestore();
+  });
+
+  it("lets an enabled lower-priority request-body rule win over a disabled higher-priority rule", async () => {
+    let seen = "";
+    const up = await listen((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        seen = Buffer.concat(chunks).toString("utf8");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"forwarded":true}');
+      });
+    });
+    const project: RogatioProject = {
+      version: 2,
+      name: "pick-highest-enabled",
+      groups: [
+        {
+          id: "disabled-group",
+          name: "disabled",
+          rules: [
+            {
+              id: "high-disabled",
+              name: "high",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://fixture\\.example/submit$",
+              },
+              resourceTypes: ["xmlhttprequest"],
+              priority: 100,
+              method: "POST",
+              type: "request-body",
+              requestBody: { mode: "replace", body: '{"high":true}' },
+            },
+          ],
+        },
+        {
+          id: "enabled-group",
+          name: "enabled",
+          rules: [
+            {
+              id: "low-enabled",
+              name: "low",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://fixture\\.example/submit$",
+              },
+              resourceTypes: ["xmlhttprequest"],
+              priority: 10,
+              method: "POST",
+              type: "request-body",
+              requestBody: { mode: "replace", body: '{"low":true}' },
+            },
+          ],
+        },
+      ],
+    };
+    const operations = compileOps(project);
+    proxy = await startInterceptProxy({
+      policy: {
+        project,
+        operations,
+        enabledGroupIds: ["enabled-group"],
+      },
+      resolver: publicResolver(),
+      dial: dialFixture(up.port),
+    });
+    const result = await proxyFetch(
+      proxy.endpoint,
+      `${FIXTURE_ORIGIN}/submit`,
+      {
+        method: "POST",
+        body: '{"original":true}',
+      },
+    );
+    expect(result.status).toBe(200);
+    expect(seen).toBe('{"low":true}');
+    await proxy.stop();
+    await closeServer(up.server);
+    proxy = undefined;
+  });
+
+  it("refuses a response-body redirect for a disabled group without fetching upstream", async () => {
+    const up = await listen((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("upstream");
+    });
+    upstream = up.server;
+    const project: RogatioProject = {
+      version: 2,
+      name: "disabled-response-body",
+      groups: [
+        {
+          id: "g-disabled",
+          name: "off",
+          rules: [
+            {
+              id: "r-resp",
+              name: "resp",
+              source: {
+                key: "url",
+                operator: "regex",
+                value: "^http://fixture\\.example/page$",
+              },
+              resourceTypes: ["main_frame"],
+              priority: 10,
+              type: "response-body",
+              responseBody: {
+                replacements: [
+                  { pattern: "upstream", replacement: "rewritten" },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const operations = compileOps(project);
+    proxy = await startInterceptProxy({
+      policy: {
+        project,
+        operations,
+        enabledGroupIds: [],
+        presetDigest: MOCK_DIGEST,
+      },
+      resolver: publicResolver(),
+      dial: dialFixture(up.port),
+      outbound: {
+        resolver: publicResolver(),
+        transport: recordingTransport(up.port),
+      },
+    });
+    const result = await originGet(
+      proxy.endpoint.port,
+      listenerPath(
+        proxy.responseBodyToken,
+        "r-resp",
+        MOCK_DIGEST,
+        `${FIXTURE_ORIGIN}/page`,
+      ),
+    );
+    expect(result.status).toBe(403);
+    expect(result.body).toBe("");
   });
 });
 

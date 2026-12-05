@@ -886,7 +886,8 @@ array/set ordering. The digest is `sha256:<64 lowercase hexadecimal characters>`
 excludes session nonce, timestamps, capabilities, and native frame segmentation. Policy
 state is memory-only and immutable for one live session. Any project, enablement,
 permission, or local-origin change tears down the session and requires a new explicit
-start.
+start. Automatic extension teardown on those edits while the native runtime is running
+is tracked separately ([#447](https://github.com/drmaas/rogatio/issues/447)).
 
 Policies larger than one native frame use bounded `policy-begin`, `policy-part`, and
 `policy-commit` messages. Each Chrome native-messaging frame has a four-byte
@@ -912,16 +913,18 @@ includes `/.rogatio/mock/` and `/.rogatio/body/`. Their Host must be
 listener's bound port. The comparison is `isAllowedLoopbackHost`. The editor server
 uses the same helper with `127.0.0.1` and `localhost` only.
 
-An absolute-form `http:` request to any other authority is accepted only for port 80.
-`CONNECT` to any other authority is accepted only for port 443 and stays a blind
-tunnel. An absolute-form or `CONNECT` authority that is this listener is not
-forwarded. An absolute-form mock or response-body path on this listener is served
-only when its Host is on the same allowlist.
+Absolute-form `http:` and `CONNECT` to any other authority are denied unless an
+enabled request-body PAC route steers that host (then cleartext HTTP is port 80
+only and `CONNECT` is port 443 as a blind tunnel to the pinned address). An
+absolute-form or `CONNECT` authority that is this listener is not forwarded.
+Disabled groups do not contribute steering routes or body-rule winners. An
+absolute-form mock or response-body path on this listener is served only when its
+Host is on the same allowlist.
 
-The listener matches an upstream URL and method against the session policy's compiled
-`request-body` and `response-body` operations and keeps the highest-priority winner
-(`pickHighest`, ties broken by rule id). A winner is authorized with
-`revalidateAuthority`. The initiator is the request target origin. This listener has
+The listener matches an upstream URL and method against operations in enabled groups
+only (`operationsInEnabledGroups`) and keeps the highest-priority winner (`pickHighest`,
+ties broken by rule id). Disabled-group rules never win steering or rewrite selection.
+A winner is authorized with `revalidateAuthority`. The initiator is the request target origin. This listener has
 no registered page context, and `Origin` and `Referer` are not the initiator. An
 authorized request-body winner is rewritten with
 `rewriteRequestBody`. A denied authorization or a failed transform forwards the
@@ -937,6 +940,10 @@ the bytes are spliced, and TLS is not decrypted.
 Response-body rules that the browser redirects to
 `/.rogatio/body/<token>/<ruleId>/<digest>/<originalUrl>` are a separate
 credential-free GET on this same listener. They are not a request-body client.
+The extension installs those redirects only for enabled-group response-body rules and
+starts the content listener only when an enabled group needs response-body or mock
+service. The listener rejects a `ruleId` whose group is not in
+`enabledGroupIds` with 403 before any outbound fetch.
 
 **Logging markers are a separate, fail-closed path.** Session-store set-only rules on
 reserved `X-Rogatio-Dispatch-*` names (band `3_000_001+`) exist so

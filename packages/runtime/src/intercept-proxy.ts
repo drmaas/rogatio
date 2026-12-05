@@ -24,6 +24,11 @@ import {
 } from "./loopback-host.js";
 import { mintToken, type RenderedMock } from "./mock.js";
 import { MOCK_LISTENER_PREFIX, parseMockRedirect } from "./mock-listener.js";
+import { operationsInEnabledGroups } from "./project-preset.js";
+import {
+  policyAllowsAbsoluteHttp,
+  policyAllowsConnect,
+} from "./proxy-steering.js";
 import { rewriteRequestBody } from "./request-body.js";
 import {
   fetchAndRewriteAuthorizedResponse,
@@ -48,6 +53,8 @@ interface ProxyEndpoint {
 export interface InterceptProxyPolicy {
   readonly project: unknown;
   readonly operations: readonly RogatioOperation[];
+  /** Enabled groups for steering and body rewrite; omitted means every group. */
+  readonly enabledGroupIds?: readonly string[];
   readonly presetDigest?: string;
   /** Exact normalized origins that may use a non-public address. */
   readonly localOrigins?: readonly string[];
@@ -758,10 +765,10 @@ async function authorizeOp(
  * revalidated, then fetched with a credential-free GET.
  * Origin-form requests are answered here and are not forwarded. Their Host
  * must be `127.0.0.1`, `localhost`, or `[::1]` with this listener's port.
- * Absolute-form HTTP to any other authority is port 80 only. CONNECT to any
- * other authority is port 443 only and stays a blind tunnel: bytes are
- * spliced with no TLS decryption, to the pinned address. An absolute-form
- * or CONNECT authority that is this listener is not forwarded.
+ * Absolute-form HTTP and CONNECT to any other authority are denied unless an
+ * enabled request-body PAC route steers that host (then HTTP is port 80 only
+ * and CONNECT port 443 is a blind tunnel to the pinned address). An
+ * absolute-form or CONNECT authority that is this listener is not forwarded.
  * The authorization initiator is the request target origin.
  */
 export async function startInterceptProxy(
@@ -847,13 +854,34 @@ export async function startInterceptProxy(
         return;
       }
 
-      const method = (req.method ?? "GET").toUpperCase();
       const active = policy;
+      if (
+        active === null ||
+        !policyAllowsAbsoluteHttp(
+          active.operations,
+          targetUrl,
+          target.hostname,
+          active.enabledGroupIds,
+        )
+      ) {
+        discardRequestBody(req);
+        endEmpty(res, 403, { connectionClose: true });
+        return;
+      }
+
+      const method = (req.method ?? "GET").toUpperCase();
+      const enabledOps =
+        active === null
+          ? []
+          : operationsInEnabledGroups(
+              active.operations,
+              active.enabledGroupIds,
+            );
       const requestOp =
         active === null
           ? null
           : ((await pickHighest(
-              active.operations,
+              enabledOps,
               "request-body",
               targetUrl,
               method,
@@ -862,7 +890,7 @@ export async function startInterceptProxy(
         active === null
           ? null
           : ((await pickHighest(
-              active.operations,
+              enabledOps,
               "response-body",
               targetUrl,
               method,
@@ -1160,6 +1188,15 @@ export async function startInterceptProxy(
       res.end();
       return;
     }
+    const enabledForResponseBody =
+      active.enabledGroupIds === undefined
+        ? true
+        : new Set(active.enabledGroupIds).has(operation.groupId);
+    if (!enabledForResponseBody) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
     if (
       operation.matcher.method !== undefined &&
       operation.matcher.method !== "GET"
@@ -1264,6 +1301,18 @@ export async function startInterceptProxy(
       return;
     }
     if (parsed.port !== 443) {
+      endConnect(clientSocket, 403, "Forbidden");
+      return;
+    }
+    if (
+      policy === null ||
+      !policyAllowsConnect(
+        policy.operations,
+        parsed.host,
+        parsed.port,
+        policy.enabledGroupIds,
+      )
+    ) {
       endConnect(clientSocket, 403, "Forbidden");
       return;
     }

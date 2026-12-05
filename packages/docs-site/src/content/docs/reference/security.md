@@ -18,10 +18,14 @@ Rogatio is local-first by design.
 When you start the local runtime for response-body or request-body rules, Rogatio may use
 Chrome native messaging, a loopback-only proxy, and a device-local CA that gates
 request-body PAC routing. The proxy does not decrypt TLS: it rewrites cleartext HTTP
-absolute-form request bodies, and HTTPS `CONNECT` is tunneled without decryption. Those
-capabilities are confined to `127.0.0.1`, capability/digest pairing, exact rule
-authorization, and the extension Start/Stop session — they are not a general network
-middlebox.
+absolute-form request bodies, and HTTPS `CONNECT` is tunneled without decryption. The
+listener defaults to deny for absolute-form HTTP and `CONNECT`: only hosts steered by
+installed request-body PAC routes are forwarded (the requests Chrome sends while the
+session is active). Other traffic to the proxy port receives `403` without dialing
+out. Those capabilities are confined to `127.0.0.1`, capability/digest pairing, exact
+rule authorization, and the extension Start/Stop session — they are not a general network
+middlebox. Co-resident local software that can open `127.0.0.1:<proxy-port>` remains
+outside the extension session boundary.
 
 ## Boundaries
 

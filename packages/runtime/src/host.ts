@@ -176,6 +176,7 @@ export function createNativeHost(options: NativeHostOptions): NativeHostHandle {
     return {
       project: policy.project,
       operations: policy.operations,
+      enabledGroupIds: policy.enabledGroupIds,
       presetDigest: policy.presetDigest,
       localOrigins,
     };
