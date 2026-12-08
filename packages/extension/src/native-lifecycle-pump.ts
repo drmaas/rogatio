@@ -419,14 +419,26 @@ export function createNativeLifecyclePump(
         }
 
         const prior = lifecycleState;
-        const result = reduceLifecycle(lifecycleState, head.event);
         if (head.event.type === "ProjectChanged") {
           abandonStartingAttempt(prior);
         }
+        const result = reduceLifecycle(lifecycleState, head.event);
         lifecycleState = result.state;
         spawnEffects(result.effects);
 
         if (head.event.type === "AttemptSettled") {
+          const settledAttempt = head.event.attempt;
+          const supersededStale =
+            prior.phase === "starting" && prior.attempt !== settledAttempt;
+          const consumedActive =
+            prior.phase === "starting" && prior.attempt === settledAttempt;
+          const staleTerminal =
+            prior.phase === "stopped" ||
+            prior.phase === "failed" ||
+            prior.phase === "stop-failed";
+          if (supersededStale || consumedActive || staleTerminal) {
+            abandonedAttempts.delete(settledAttempt);
+          }
           const matchesAttempt =
             pendingStart !== null &&
             (pendingStart.attempt === head.event.attempt ||

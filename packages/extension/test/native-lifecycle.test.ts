@@ -86,6 +86,26 @@ describe("native-lifecycle reducer", () => {
     expect(settled.effects).toHaveLength(0);
   });
 
+  const newerStartingUnarmed: LifecycleState = {
+    phase: "starting",
+    attempt: 2,
+    sessionId: "session-b",
+    cancel: false,
+    armed: false,
+  };
+
+  it("stale hostTouched with newer unarmed starting attempt does not stop", () => {
+    const settled = reduceLifecycle(newerStartingUnarmed, {
+      type: "AttemptSettled",
+      attempt: 1,
+      sessionId: "session-a",
+      outcome: "not-ok",
+      hostTouched: true,
+    });
+    expect(settled.state).toEqual(newerStartingUnarmed);
+    expect(settled.effects).toHaveLength(0);
+  });
+
   it("StopSettled for a different session id leaves stopping unchanged", () => {
     const state: LifecycleState = {
       phase: "stopping",
