@@ -400,6 +400,7 @@ describe("startNativeSession pacRoutes", () => {
     expect(result).toEqual({
       ok: false,
       reason: "response-body-token-missing",
+      hostTouched: true,
     });
   });
 

@@ -1161,7 +1161,6 @@ export function createExtensionApplication(
         return nativeLifecycle.handleStatus();
       }
       if (request.command === "start-native-runtime") {
-        console.log("[rogatio] start-native-runtime invoked");
         const startResult = await nativeLifecycle.handleStart();
         if (!startResult.ok) return startResult;
         if (

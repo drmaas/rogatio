@@ -341,11 +341,11 @@ export async function startNativeSession(
         await rollbackBodyMarkers(options.bodyMarkers);
         return { ok: false, reason: "session-arm-failed", hostTouched };
       }
-      options.onHostArmed?.();
       if (options.isCancelled?.()) {
         await rollbackBodyMarkers(options.bodyMarkers);
         return { ok: false, reason: "cancelled", hostTouched };
       }
+      options.onHostArmed?.();
     }
     if (options.isCancelled?.()) {
       await rollbackBodyMarkers(options.bodyMarkers);
@@ -366,6 +366,10 @@ export async function startNativeSession(
         },
       });
       hostTouched = true;
+      if (options.isCancelled?.()) {
+        await rollbackBodyMarkers(options.bodyMarkers);
+        return { ok: false, reason: "cancelled", hostTouched };
+      }
       console.log(
         "[rogatio] project.set response:",
         JSON.stringify(projectSetResponse),

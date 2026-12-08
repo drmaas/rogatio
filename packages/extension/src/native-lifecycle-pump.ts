@@ -165,6 +165,19 @@ export function createNativeLifecyclePump(
             })
           : await options.afterStartSuccess(),
       );
+      return;
+    }
+    if (lifecycleState.phase === "stop-failed") {
+      const deferred = pendingStart;
+      pendingStart = null;
+      pendingStartFailureCode = null;
+      deferred.resolve(
+        options.failure("extension.native-runtime-transition", {
+          reason:
+            nativeRuntimeError ??
+            "The native runtime could not be stopped before starting again.",
+        }),
+      );
     }
   }
 
@@ -198,9 +211,25 @@ export function createNativeLifecyclePump(
     });
   }
 
-  function enqueueEvent(event: LifecycleEvent): void {
-    mailbox.push({ kind: "event", event });
+  function schedulePump(): void {
+    if (pumpRunning) return;
     void runPump();
+  }
+
+  function enqueueEvent(event: LifecycleEvent): void {
+    const item: MailboxItem = { kind: "event", event };
+    const head = mailbox[0];
+    if (
+      event.type === "StopSettled" &&
+      head !== undefined &&
+      head.kind === "start" &&
+      lifecycleState.phase === "stopping"
+    ) {
+      mailbox.unshift(item);
+    } else {
+      mailbox.push(item);
+    }
+    schedulePump();
   }
 
   async function runStartEffect(
@@ -311,10 +340,12 @@ export function createNativeLifecyclePump(
   async function runPump(): Promise<void> {
     if (pumpRunning) return;
     pumpRunning = true;
+    let blockedOnStartWhileStopping = false;
     try {
       while (mailbox.length > 0) {
         const head = mailbox[0];
         if (head.kind === "start" && lifecycleState.phase === "stopping") {
+          blockedOnStartWhileStopping = true;
           break;
         }
         mailbox.shift();
@@ -380,7 +411,8 @@ export function createNativeLifecyclePump(
           } else if (
             pendingStart !== null &&
             (lifecycleState.phase === "stopped" ||
-              lifecycleState.phase === "failed")
+              lifecycleState.phase === "failed" ||
+              lifecycleState.phase === "stop-failed")
           ) {
             await resolvePendingStart();
           }
@@ -388,9 +420,11 @@ export function createNativeLifecyclePump(
       }
     } finally {
       pumpRunning = false;
-      if (mailbox.length > 0) {
-        void runPump();
-      }
+    }
+    if (mailbox.length > 0 && !blockedOnStartWhileStopping) {
+      queueMicrotask(() => {
+        schedulePump();
+      });
     }
   }
 
@@ -403,18 +437,18 @@ export function createNativeLifecyclePump(
     },
     enqueueProjectChanged() {
       mailbox.push({ kind: "event", event: { type: "ProjectChanged" } });
-      void runPump();
+      schedulePump();
     },
     handleStart(): Promise<ApplicationResponse> {
       return new Promise((resolve) => {
         mailbox.push({ kind: "start", resolve });
-        void runPump();
+        schedulePump();
       });
     },
     handleStop(): Promise<ApplicationResponse> {
       return new Promise((resolve) => {
         mailbox.push({ kind: "stop", resolve });
-        void runPump();
+        schedulePump();
       });
     },
     handleStatus(): ApplicationResponse {

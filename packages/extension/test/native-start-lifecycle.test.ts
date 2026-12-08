@@ -218,6 +218,89 @@ describe("native start lifecycle", () => {
     expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
   });
 
+  async function exerciseLateSettleAfterSessionB(
+    firstStart: () => { state: string; message?: string } | "throw",
+  ) {
+    let startN = 0;
+    const startGate = createDeferred<void>();
+    const { app, nativeRuntime, phase, stopCalls } = createTestApp();
+    const startMock = nativeRuntime.start as ReturnType<typeof vi.fn>;
+    startMock.mockImplementation(async () => {
+      startN++;
+      if (startN === 1) {
+        await startGate.promise;
+        const result = firstStart();
+        if (result === "throw") {
+          throw new Error("late-start-throw");
+        }
+        if (result.state === "started") {
+          return result;
+        }
+        return {
+          state: result.state,
+          message: result.message,
+        };
+      }
+      return {
+        state: "started" as const,
+        proxy: { host: "127.0.0.1", port: 9 },
+      };
+    });
+    const startA = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(() => {
+      expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
+    });
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stopped");
+    });
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    const stopCountAtB = stopCalls.length;
+    startGate.resolve();
+    await startA;
+    expect(stopCalls.length).toBe(stopCountAtB);
+    expect(await phase()).toBe("started");
+  }
+
+  it("late ok from a cancelled start does not stop session B", async () => {
+    await exerciseLateSettleAfterSessionB(() => ({
+      state: "started",
+      proxy: { host: "127.0.0.1", port: 9 },
+    }));
+  });
+
+  it("late not-ok from a cancelled start does not stop session B", async () => {
+    await exerciseLateSettleAfterSessionB(() => ({
+      state: "failed",
+      message: "late-not-ok",
+    }));
+  });
+
+  it("late throw from a cancelled start does not stop session B", async () => {
+    await exerciseLateSettleAfterSessionB(() => "throw");
+  });
+
+  it("start from stop-failed does not call runtime.start when stop fails again", async () => {
+    const { app, phase, nativeRuntime } = createTestApp();
+    nativeRuntime.stop.mockResolvedValue({ state: "stop-failed" });
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stop-failed");
+    });
+    const retry = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(retry.ok).toBe(false);
+    expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
+    expect(await phase()).toBe("stop-failed");
+  });
+
   it("stop while start() is in flight resolves and the late ok does not leave phase started", async () => {
     const startGate = createDeferred<void>();
     const { app, nativeRuntime, phase, stopCalls } = createTestApp({
@@ -329,6 +412,35 @@ describe("native start lifecycle", () => {
     expect(
       sendCalls.some((call) => call.type === "runtime.set-file-root"),
     ).toBe(false);
+  });
+
+  it("save-project while started stops and a conflict does not", async () => {
+    const { app, phase, stopCalls, stored } = createTestApp();
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    const revision = (stored() as ReturnType<typeof initialStored>).projects.p1
+      .revision;
+    await app.handle({
+      version: 1,
+      command: "save-project",
+      projectId: "p1",
+      expectedRevision: revision,
+      data: project,
+    });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stopped");
+    });
+    expect(stopCalls.length).toBe(1);
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    const stopsAfterResume = stopCalls.length;
+    await app.handle({
+      version: 1,
+      command: "save-project",
+      projectId: "p1",
+      expectedRevision: revision + 99,
+      data: project,
+    });
+    expect(stopCalls.length).toBe(stopsAfterResume);
   });
 
   it("switch-project tears down a started native session", async () => {
