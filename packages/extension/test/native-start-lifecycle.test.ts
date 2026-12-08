@@ -274,15 +274,46 @@ describe("native start lifecycle", () => {
 
   it("late throw from a cancelled start does not stop a newer starting attempt", async () => {
     const projectSetGate = createDeferred<void>();
-    const { app, nativeRuntime, phase, stopCalls } = createTestApp({
-      projectSetGate,
-    });
+    let projectSetInvocations = 0;
+    const { app, nativeRuntime, phase, stopCalls } = createTestApp();
+    nativeRuntime.send.mockImplementation(
+      async (envelope: { type: string; metadata: Record<string, unknown> }) => {
+        if (envelope.type === "runtime.project.set") {
+          projectSetInvocations++;
+          const invocation = projectSetInvocations;
+          await projectSetGate.promise;
+          if (invocation === 1) {
+            throw new Error("late-project-set-throw");
+          }
+          return {
+            protocol: "v1" as const,
+            type: "runtime.project.set",
+            metadata: { ok: true, presetDigest: "digest" },
+          };
+        }
+        if (envelope.type === "runtime.check-directory") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.check-directory",
+            metadata: {
+              ok: true,
+              path: envelope.metadata.path,
+            },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true },
+        };
+      },
+    );
     const startA = app.handle({
       version: 1,
       command: "start-native-runtime",
     });
     await vi.waitFor(() => {
-      expect(nativeRuntime.beginSession).toHaveBeenCalled();
+      expect(projectSetInvocations).toBe(1);
     });
     await app.handle({ version: 1, command: "stop-native-runtime" });
     await vi.waitFor(async () => {
@@ -296,9 +327,6 @@ describe("native start lifecycle", () => {
       expect(await phase()).toBe("starting");
     });
     const stopCountAtB = stopCalls.length;
-    nativeRuntime.sendPolicy.mockImplementationOnce(async () => {
-      throw new Error("late-policy-throw");
-    });
     projectSetGate.resolve();
     await expect(startA).resolves.toMatchObject({ ok: false });
     await startB;
@@ -654,5 +682,117 @@ describe("native start lifecycle", () => {
     });
     expect(stopAttempts).toBeGreaterThanOrEqual(2);
     expect(nativeRuntime.start.mock.calls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("stop while computeDigest is pending does not call nativeRuntime.start", async () => {
+    const digestGate = createDeferred<void>();
+    const digestSpy = vi
+      .spyOn(crypto.subtle, "digest")
+      .mockImplementation(async () => {
+        await digestGate.promise;
+        return new Uint8Array(32).buffer;
+      });
+    try {
+      const { app, nativeRuntime, phase } = createTestApp();
+      const start = app.handle({
+        version: 1,
+        command: "start-native-runtime",
+      });
+      await vi.waitFor(() => expect(digestSpy).toHaveBeenCalled());
+      void app.handle({ version: 1, command: "stop-native-runtime" });
+      await vi.waitFor(async () => expect(await phase()).toBe("stopped"));
+      await expect(start).resolves.toMatchObject({ ok: false });
+      digestGate.resolve();
+      await vi.waitFor(async () => {
+        await digestSpy.mock.results.at(-1)?.value;
+      });
+      for (let i = 0; i < 50; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (nativeRuntime.start.mock.calls.length > 0) {
+          break;
+        }
+      }
+      expect(nativeRuntime.start).toHaveBeenCalledTimes(0);
+    } finally {
+      digestSpy.mockRestore();
+    }
+  });
+
+  it("late project.set after stop-failed does not call nativeRuntime.start", async () => {
+    const projectSetGate = createDeferred<void>();
+    let stopAttempts = 0;
+    const { app, nativeRuntime, phase } = createTestApp({ projectSetGate });
+    nativeRuntime.stop.mockImplementation(async () => {
+      stopAttempts++;
+      return stopAttempts === 1
+        ? { state: "stop-failed" as const }
+        : { state: "stopped" as const };
+    });
+    const start = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(() =>
+      expect(nativeRuntime.beginSession).toHaveBeenCalled(),
+    );
+    void app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => expect(await phase()).toBe("stop-failed"));
+    projectSetGate.resolve();
+    await start;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (nativeRuntime.start.mock.calls.length > 0) {
+        break;
+      }
+    }
+    expect(nativeRuntime.start).toHaveBeenCalledTimes(0);
+  });
+
+  it("project.set throw stops the armed session and the next Start can run", async () => {
+    let projectSetAttempts = 0;
+    const { app, nativeRuntime, phase, stopCalls } = createTestApp();
+    nativeRuntime.send.mockImplementation(
+      async (envelope: { type: string; metadata: Record<string, unknown> }) => {
+        if (envelope.type === "runtime.project.set") {
+          projectSetAttempts++;
+          if (projectSetAttempts === 1) {
+            throw new Error("project-set-throw");
+          }
+          return {
+            protocol: "v1" as const,
+            type: "runtime.project.set",
+            metadata: { ok: true, presetDigest: "digest" },
+          };
+        }
+        if (envelope.type === "runtime.check-directory") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.check-directory",
+            metadata: {
+              ok: true,
+              path: envelope.metadata.path,
+            },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true },
+        };
+      },
+    );
+    const first = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(first.ok).toBe(false);
+    expect(stopCalls).toHaveLength(1);
+    const second = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(second.ok).toBe(true);
+    expect(await phase()).toBe("started");
+    expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
   });
 });

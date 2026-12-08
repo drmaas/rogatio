@@ -407,7 +407,15 @@ export async function startNativeSession(
   console.log("[rogatio] sending policy frames");
   await options.nativeRuntime.sendPolicy(policyFrames);
 
+  if (options.isCancelled?.()) {
+    await rollbackBodyMarkers(options.bodyMarkers);
+    return { ok: false, reason: "cancelled", hostTouched };
+  }
   const policyDigest = await computeDigest(policyResult.value);
+  if (options.isCancelled?.()) {
+    await rollbackBodyMarkers(options.bodyMarkers);
+    return { ok: false, reason: "cancelled", hostTouched };
+  }
 
   const policyOps = (policyResult.value as { operations?: unknown }).operations;
   const operations = Array.isArray(policyOps)

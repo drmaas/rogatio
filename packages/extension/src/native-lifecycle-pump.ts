@@ -104,43 +104,24 @@ export function createNativeLifecyclePump(
   let pumpRunning = false;
   let pendingStart: DeferredStart | null = null;
   let pendingStartFailureCode: ExtensionDiagnosticCode | null = null;
+  const abandonedAttempts = new Set<number>();
 
   function phase(): ExtensionNativePhase {
     return extensionPhase(lifecycleState);
   }
 
-  function isStartCancelled(attempt: number, sessionId: string): boolean {
-    if (
-      lifecycleState.phase === "starting" &&
-      lifecycleState.attempt === attempt
-    ) {
-      return lifecycleState.cancel;
+  function abandonAttempt(attempt: number): void {
+    abandonedAttempts.add(attempt);
+  }
+
+  function isStartCancelled(attemptId: number, _sessionId: string): boolean {
+    return abandonedAttempts.has(attemptId);
+  }
+
+  function abandonStartingAttempt(state: LifecycleState): void {
+    if (state.phase === "starting") {
+      abandonAttempt(state.attempt);
     }
-    if (
-      lifecycleState.phase === "stopping" &&
-      lifecycleState.sessionId === sessionId
-    ) {
-      return true;
-    }
-    if (
-      lifecycleState.phase === "stop-failed" &&
-      lifecycleState.sessionId === sessionId
-    ) {
-      return true;
-    }
-    if (
-      lifecycleState.phase === "started" &&
-      lifecycleState.sessionId !== sessionId
-    ) {
-      return true;
-    }
-    if (
-      pendingStart?.attempt === attempt &&
-      lifecycleState.phase !== "starting"
-    ) {
-      return true;
-    }
-    return false;
   }
 
   function bodyMarkers() {
@@ -268,6 +249,7 @@ export function createNativeLifecyclePump(
     attempt: number,
   ): Promise<void> {
     let hostTouched = false;
+    let hostArmed = false;
     try {
       if (isStartCancelled(attempt, sessionId)) {
         pendingStartFailureCode = "extension.native-runtime-transition";
@@ -286,6 +268,7 @@ export function createNativeLifecyclePump(
         nativeRuntime: options.nativeRuntime,
         isCancelled: () => isStartCancelled(attempt, sessionId),
         onHostArmed: () => {
+          hostArmed = true;
           enqueueEvent({ type: "HostArmed", attempt });
         },
         getProject: options.getLiveProject,
@@ -340,6 +323,17 @@ export function createNativeLifecyclePump(
         hostTouched: sessionResult.hostTouched,
       });
     } catch (error) {
+      if (isStartCancelled(attempt, sessionId)) {
+        pendingStartFailureCode = "extension.native-runtime-transition";
+        enqueueEvent({
+          type: "AttemptSettled",
+          attempt,
+          sessionId,
+          outcome: "not-ok",
+          hostTouched: hostArmed,
+        });
+        return;
+      }
       const message = error instanceof Error ? error.message : "";
       if (isNativeHostOriginForbiddenMessage(message)) {
         nativeRuntimeError = nativeHostOriginMismatchMessage(
@@ -408,6 +402,7 @@ export function createNativeLifecyclePump(
         if (head.kind === "stop") {
           const prior = lifecycleState;
           const result = reduceLifecycle(lifecycleState, { type: "Stop" });
+          abandonStartingAttempt(prior);
           if (
             prior.phase === "starting" &&
             pendingStart !== null &&
@@ -423,7 +418,11 @@ export function createNativeLifecyclePump(
           continue;
         }
 
+        const prior = lifecycleState;
         const result = reduceLifecycle(lifecycleState, head.event);
+        if (head.event.type === "ProjectChanged") {
+          abandonStartingAttempt(prior);
+        }
         lifecycleState = result.state;
         spawnEffects(result.effects);
 

@@ -132,6 +132,9 @@ export function settleAttempt(
   }
 
   const effects: LifecycleEffect[] = [];
+  if (state.phase === "starting" && state.attempt !== attempt) {
+    return { state, effects };
+  }
   if (hostTouched) {
     const armed = armedSessionId(state);
     if (state.phase === "started" && armed !== null && armed !== sessionId) {
