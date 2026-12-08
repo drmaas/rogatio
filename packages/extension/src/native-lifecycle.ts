@@ -50,6 +50,7 @@ export type LifecycleState =
       readonly phase: "stopping";
       readonly sessionId: string;
       readonly pendingStart?: boolean;
+      readonly recoverPhase?: "stopped" | "failed";
     }
   | {
       readonly phase: "stop-failed";
@@ -114,7 +115,11 @@ export function settleAttempt(
     const cancelled = state.cancel || outcome !== "ok";
     if (cancelled && hostTouched) {
       return {
-        state: { phase: "stopping", sessionId: state.sessionId },
+        state: {
+          phase: "stopping",
+          sessionId: state.sessionId,
+          recoverPhase: state.cancel ? "stopped" : "failed",
+        },
         effects: [{ type: "stop", sessionId: state.sessionId }],
       };
     }
@@ -129,7 +134,10 @@ export function settleAttempt(
   const effects: LifecycleEffect[] = [];
   if (hostTouched) {
     const armed = armedSessionId(state);
-    if (armed !== null && armed === sessionId) {
+    if (state.phase === "started" && armed !== null && armed !== sessionId) {
+      return { state, effects };
+    }
+    if (armed === null || armed === sessionId) {
       effects.push({ type: "stop", sessionId });
     }
   }
@@ -157,7 +165,11 @@ export function reduceLifecycle(
       const next = { ...state, cancel: true };
       if (state.armed) {
         return {
-          state: { phase: "stopping", sessionId: state.sessionId },
+          state: {
+            phase: "stopping",
+            sessionId: state.sessionId,
+            recoverPhase: "stopped",
+          },
           effects: [{ type: "stop", sessionId: state.sessionId }],
           stopResolved: true,
         };
@@ -166,14 +178,22 @@ export function reduceLifecycle(
     }
     if (state.phase === "started") {
       return {
-        state: { phase: "stopping", sessionId: state.sessionId },
+        state: {
+          phase: "stopping",
+          sessionId: state.sessionId,
+          recoverPhase: "stopped",
+        },
         effects: [{ type: "stop", sessionId: state.sessionId }],
         stopResolved: true,
       };
     }
     if (state.phase === "stop-failed") {
       return {
-        state: { phase: "stopping", sessionId: state.sessionId },
+        state: {
+          phase: "stopping",
+          sessionId: state.sessionId,
+          recoverPhase: "stopped",
+        },
         effects: [{ type: "stop", sessionId: state.sessionId }],
         stopResolved: true,
       };
@@ -194,6 +214,7 @@ export function reduceLifecycle(
           phase: "stopping",
           sessionId: state.sessionId,
           pendingStart: true,
+          recoverPhase: "stopped",
         },
         effects: [{ type: "stop", sessionId: state.sessionId }],
       };
@@ -220,7 +241,11 @@ export function reduceLifecycle(
     }
     if (state.cancel) {
       return {
-        state: { phase: "stopping", sessionId: state.sessionId },
+        state: {
+          phase: "stopping",
+          sessionId: state.sessionId,
+          recoverPhase: "stopped",
+        },
         effects: [{ type: "stop", sessionId: state.sessionId }],
       };
     }
@@ -245,7 +270,9 @@ export function reduceLifecycle(
             effects: [{ type: "runStart", sessionId: newSessionId, attempt }],
           };
         }
-        return { state: { phase: "stopped" }, effects: [] };
+        const nextPhase =
+          state.recoverPhase === "failed" ? "failed" : "stopped";
+        return { state: { phase: nextPhase }, effects: [] };
       }
       return {
         state: {

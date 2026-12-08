@@ -387,6 +387,9 @@ export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
         // Best-effort PAC clear.
       }
       if (!port || armedSessionId !== sessionId) {
+        if (armedSessionId === sessionId) {
+          armedSessionId = null;
+        }
         return { state: "stopped" };
       }
       const activePort = port;

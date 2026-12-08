@@ -109,12 +109,38 @@ export function createNativeLifecyclePump(
     return extensionPhase(lifecycleState);
   }
 
-  function isStartCancelled(attempt: number): boolean {
-    return (
+  function isStartCancelled(attempt: number, sessionId: string): boolean {
+    if (
       lifecycleState.phase === "starting" &&
-      lifecycleState.attempt === attempt &&
-      lifecycleState.cancel
-    );
+      lifecycleState.attempt === attempt
+    ) {
+      return lifecycleState.cancel;
+    }
+    if (
+      lifecycleState.phase === "stopping" &&
+      lifecycleState.sessionId === sessionId
+    ) {
+      return true;
+    }
+    if (
+      lifecycleState.phase === "stop-failed" &&
+      lifecycleState.sessionId === sessionId
+    ) {
+      return true;
+    }
+    if (
+      lifecycleState.phase === "started" &&
+      lifecycleState.sessionId !== sessionId
+    ) {
+      return true;
+    }
+    if (
+      pendingStart?.attempt === attempt &&
+      lifecycleState.phase !== "starting"
+    ) {
+      return true;
+    }
+    return false;
   }
 
   function bodyMarkers() {
@@ -154,16 +180,13 @@ export function createNativeLifecyclePump(
       const code =
         pendingStartFailureCode ?? "extension.native-runtime-transition";
       const error = nativeRuntimeError;
-      const failedStart = pendingStartFailureCode !== null || error !== null;
       pendingStart = null;
       pendingStartFailureCode = null;
       deferred.resolve(
-        failedStart
-          ? options.failure(code, {
-              reason:
-                error ?? "The native runtime failed before it could start.",
-            })
-          : await options.afterStartSuccess(),
+        options.failure(code, {
+          reason:
+            error ?? "The native runtime was stopped before it could start.",
+        }),
       );
       return;
     }
@@ -192,23 +215,31 @@ export function createNativeLifecyclePump(
   }
 
   async function runStopEffect(sessionId: string): Promise<void> {
-    const stopResult = await stopNativeSession({
-      extensionId: options.extensionId,
-      sessionId,
-      nativeRuntime: options.nativeRuntime,
-      getProject: options.getLiveProject,
-      bodyMarkers: bodyMarkers(),
-    });
-    const outcome =
-      stopResult.state === "stop-failed" ? "stop-failed" : "stopped";
-    if (outcome === "stopped") {
-      await options.afterStopSideEffects();
+    try {
+      const stopResult = await stopNativeSession({
+        extensionId: options.extensionId,
+        sessionId,
+        nativeRuntime: options.nativeRuntime,
+        getProject: options.getLiveProject,
+        bodyMarkers: bodyMarkers(),
+      });
+      const outcome =
+        stopResult.state === "stop-failed" ? "stop-failed" : "stopped";
+      if (outcome === "stopped") {
+        await options.afterStopSideEffects();
+      }
+      enqueueEvent({
+        type: "StopSettled",
+        sessionId,
+        outcome,
+      });
+    } catch {
+      enqueueEvent({
+        type: "StopSettled",
+        sessionId,
+        outcome: "stop-failed",
+      });
     }
-    enqueueEvent({
-      type: "StopSettled",
-      sessionId,
-      outcome,
-    });
   }
 
   function schedulePump(): void {
@@ -238,7 +269,8 @@ export function createNativeLifecyclePump(
   ): Promise<void> {
     let hostTouched = false;
     try {
-      if (isStartCancelled(attempt)) {
+      if (isStartCancelled(attempt, sessionId)) {
+        pendingStartFailureCode = "extension.native-runtime-transition";
         enqueueEvent({
           type: "AttemptSettled",
           attempt,
@@ -252,16 +284,16 @@ export function createNativeLifecyclePump(
         extensionId: options.extensionId,
         sessionId,
         nativeRuntime: options.nativeRuntime,
-        isCancelled: () => isStartCancelled(attempt),
+        isCancelled: () => isStartCancelled(attempt, sessionId),
         onHostArmed: () => {
-          if (isStartCancelled(attempt)) return;
           enqueueEvent({ type: "HostArmed", attempt });
         },
         getProject: options.getLiveProject,
         bodyMarkers: bodyMarkers(),
       });
       hostTouched = sessionResult.hostTouched;
-      if (isStartCancelled(attempt)) {
+      if (isStartCancelled(attempt, sessionId)) {
+        pendingStartFailureCode = "extension.native-runtime-transition";
         enqueueEvent({
           type: "AttemptSettled",
           attempt,
@@ -374,7 +406,15 @@ export function createNativeLifecyclePump(
         }
 
         if (head.kind === "stop") {
+          const prior = lifecycleState;
           const result = reduceLifecycle(lifecycleState, { type: "Stop" });
+          if (
+            prior.phase === "starting" &&
+            pendingStart !== null &&
+            pendingStart.attempt === prior.attempt
+          ) {
+            pendingStartFailureCode = "extension.native-runtime-transition";
+          }
           lifecycleState = result.state;
           spawnEffects(result.effects);
           if (result.stopResolved) {

@@ -42,40 +42,62 @@ describe("native-lifecycle reducer", () => {
     expect(second.effects).toHaveLength(0);
   });
 
-  it("stale ok AttemptSettled does not stop a newer session", () => {
-    const state: LifecycleState = { phase: "started", sessionId: "session-b" };
-    const settled = settleAttempt(state, {
+  const newerStarting: LifecycleState = {
+    phase: "starting",
+    attempt: 2,
+    sessionId: "session-b",
+    cancel: false,
+    armed: true,
+  };
+
+  it("stale ok AttemptSettled does not stop a newer starting attempt", () => {
+    const settled = reduceLifecycle(newerStarting, {
       type: "AttemptSettled",
       attempt: 1,
       sessionId: "session-a",
       outcome: "ok",
       hostTouched: true,
     });
+    expect(settled.state).toEqual(newerStarting);
     expect(settled.effects).toHaveLength(0);
   });
 
-  it("stale not-ok AttemptSettled does not stop a newer session", () => {
-    const state: LifecycleState = { phase: "started", sessionId: "session-b" };
-    const settled = settleAttempt(state, {
+  it("stale not-ok AttemptSettled does not stop a newer starting attempt", () => {
+    const settled = reduceLifecycle(newerStarting, {
       type: "AttemptSettled",
       attempt: 1,
       sessionId: "session-a",
       outcome: "not-ok",
       hostTouched: true,
     });
+    expect(settled.state).toEqual(newerStarting);
     expect(settled.effects).toHaveLength(0);
   });
 
-  it("stale throw AttemptSettled does not stop a newer session", () => {
-    const state: LifecycleState = { phase: "started", sessionId: "session-b" };
-    const settled = settleAttempt(state, {
+  it("stale throw AttemptSettled does not stop a newer starting attempt", () => {
+    const settled = reduceLifecycle(newerStarting, {
       type: "AttemptSettled",
       attempt: 1,
       sessionId: "session-a",
       outcome: "throw",
       hostTouched: true,
     });
+    expect(settled.state).toEqual(newerStarting);
     expect(settled.effects).toHaveLength(0);
+  });
+
+  it("StopSettled for a different session id leaves stopping unchanged", () => {
+    const state: LifecycleState = {
+      phase: "stopping",
+      sessionId: "session-b",
+    };
+    const result = reduceLifecycle(state, {
+      type: "StopSettled",
+      sessionId: "session-a",
+      outcome: "stopped",
+    });
+    expect(result.state).toEqual(state);
+    expect(result.effects).toHaveLength(0);
   });
 
   it("StopSettled stop-failed keeps the session id", () => {

@@ -352,6 +352,7 @@ export async function startNativeSession(
       return { ok: false, reason: "cancelled", hostTouched };
     }
     console.log("[rogatio] sending runtime.project.set");
+    hostTouched = true;
     try {
       const projectSetResponse = await send({
         protocol: "v1",
@@ -365,7 +366,6 @@ export async function startNativeSession(
             : {}),
         },
       });
-      hostTouched = true;
       if (options.isCancelled?.()) {
         await rollbackBodyMarkers(options.bodyMarkers);
         return { ok: false, reason: "cancelled", hostTouched };

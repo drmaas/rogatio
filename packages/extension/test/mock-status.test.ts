@@ -391,7 +391,7 @@ describe("mock extension status", () => {
     expect(state).toMatchObject({
       ok: true,
       value: {
-        ruleStatuses: [{ status: "needs runtime" }],
+        ruleStatuses: [{ status: "error" }],
       },
     });
   });

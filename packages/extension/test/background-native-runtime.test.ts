@@ -185,6 +185,15 @@ describe("createNativeRuntimeAdapter", () => {
     ).toHaveLength(1);
   });
 
+  it("stop for the armed id clears the arm when the port is already gone", async () => {
+    const adapter = await loadAdapter();
+    await adapter.beginSession("session-a");
+    const result = await adapter.stop("session-a");
+    expect(result.state).toBe("stopped");
+    const armed = await adapter.beginSession("session-b");
+    expect(armed.ok).toBe(true);
+  });
+
   it("beginSession does not replace a different armed id", async () => {
     const adapter = await loadAdapter();
     await warmPort(adapter);
