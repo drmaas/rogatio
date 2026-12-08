@@ -233,6 +233,28 @@ async function rollbackBodyMarkers(
   await removeSessionBodyMarkers(bodyMarkers.api);
 }
 
+async function safeRollbackBodyMarkers(
+  bodyMarkers: NativeSessionOptions["bodyMarkers"],
+): Promise<void> {
+  try {
+    await rollbackBodyMarkers(bodyMarkers);
+  } catch (error) {
+    console.log("[rogatio] rollbackBodyMarkers failed:", error);
+  }
+}
+
+async function safeClearRedirectMarkers(
+  bodyMarkers: NativeSessionOptions["bodyMarkers"],
+): Promise<void> {
+  if (bodyMarkers === undefined) return;
+  try {
+    await clearMockRedirects(bodyMarkers.api);
+    await removeResponseBodyRedirects(bodyMarkers.api);
+  } catch (error) {
+    console.log("[rogatio] redirect marker cleanup failed:", error);
+  }
+}
+
 async function syncBodyMarkersAfterStart(
   options: NativeSessionOptions,
   projectData: unknown,
@@ -479,7 +501,6 @@ export async function startNativeSession(
       ) {
         await removeResponseBodyRedirects(redirectApi);
         await rollbackBodyMarkers(options.bodyMarkers);
-        await options.nativeRuntime.stop(sessionId);
         return {
           ok: false,
           reason: "response-body-token-missing",
@@ -593,7 +614,7 @@ export async function startNativeSession(
     };
   } catch (error) {
     console.log("[rogatio] startNativeSession exception:", error);
-    await rollbackBodyMarkers(options.bodyMarkers);
+    await safeRollbackBodyMarkers(options.bodyMarkers);
     return {
       ok: false,
       reason: stableStartFailureReason(error),
@@ -608,11 +629,8 @@ export async function stopNativeSession(
   | { ok: true; state: "stopped" }
   | { ok: false; reason: string; state: "stop-failed" }
 > {
-  if (options.bodyMarkers !== undefined) {
-    await clearMockRedirects(options.bodyMarkers.api);
-    await removeResponseBodyRedirects(options.bodyMarkers.api);
-  }
-  await rollbackBodyMarkers(options.bodyMarkers);
+  await safeClearRedirectMarkers(options.bodyMarkers);
+  await safeRollbackBodyMarkers(options.bodyMarkers);
   const sessionId = options.sessionId;
   if (sessionId === undefined || sessionId === "") {
     return { ok: false, reason: "no-session-id", state: "stop-failed" };

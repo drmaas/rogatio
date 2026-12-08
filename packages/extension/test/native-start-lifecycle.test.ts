@@ -1,6 +1,7 @@
 import type { RogatioProject } from "@rogatio/schema";
 import { describe, expect, it, vi } from "vitest";
 import { createExtensionApplication } from "../src/service-worker.js";
+import { chromeHeldInstaller } from "./dnr-harness.js";
 
 const project: RogatioProject = {
   version: 2,
@@ -28,6 +29,33 @@ const project: RogatioProject = {
   ],
 };
 
+const bodyMarkerProject: RogatioProject = {
+  version: 2,
+  name: "Body lifecycle",
+  groups: [
+    {
+      id: "g1",
+      name: "g1",
+      rules: [
+        {
+          id: "body-req-1",
+          name: "body-req-1",
+          source: {
+            key: "url",
+            operator: "regex",
+            value: "^https://example\\.com/api$",
+          },
+          resourceTypes: ["xmlhttprequest"],
+          priority: 50,
+          method: "POST",
+          type: "request-body",
+          requestBody: { mode: "replace", body: '{"ok":true}' },
+        },
+      ],
+    },
+  ],
+};
+
 function initialStored() {
   return {
     version: 2 as const,
@@ -40,6 +68,24 @@ function initialStored() {
         createdAt: 1,
         updatedAt: 1,
         data: project,
+        enabledGroupIds: ["g1"],
+      },
+    },
+  };
+}
+
+function initialStoredBody() {
+  return {
+    version: 2 as const,
+    activeProjectId: "p1",
+    projects: {
+      p1: {
+        id: "p1",
+        name: "Body lifecycle",
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        data: bodyMarkerProject,
         enabledGroupIds: ["g1"],
       },
     },
@@ -65,9 +111,12 @@ function createTestApp(
     readonly alreadyStarted?: boolean;
     readonly stopResult?: { readonly state: "stopped" | "stop-failed" };
     readonly beginSession?: (sessionId: string) => Promise<{ ok: boolean }>;
+    readonly chromeApi?: import("../src/chrome.js").ChromeApi;
+    readonly runtimeStripPathAvailable?: boolean;
+    readonly stored?: unknown;
   } = {},
 ) {
-  let stored: unknown = initialStored();
+  let stored: unknown = overrides.stored ?? initialStored();
   let blockRepositoryRead = overrides.blockRepositoryRead === true;
   const startCalls: unknown[] = [];
   const stopCalls: string[] = [];
@@ -163,6 +212,8 @@ function createTestApp(
     nativeRuntime: nativeRuntime as never,
     generateId: () => "p1",
     now: () => 1,
+    chromeApi: overrides.chromeApi,
+    runtimeStripPathAvailable: overrides.runtimeStripPathAvailable,
   });
   async function phase() {
     const state = await app.handle({
@@ -983,5 +1034,123 @@ describe("native start lifecycle", () => {
     expect(second.ok).toBe(true);
     expect(await phase()).toBe("started");
     expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejected storage.local.set after host start still stops the host once (strip path off)", async () => {
+    const held = chromeHeldInstaller();
+    held.storage.set = async (_value: Record<string, unknown>) => {
+      throw new Error("storage-reject");
+    };
+    const { app, nativeRuntime, phase, stopCalls } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: initialStoredBody(),
+    });
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
+    expect(stopCalls[0]).toBeTruthy();
+    const phaseNow = await phase();
+    expect(["failed", "stopped"]).toContain(phaseNow);
+    const stopAgain = await app.handle({
+      version: 1,
+      command: "stop-native-runtime",
+    });
+    expect(stopAgain.ok).toBe(true);
+    expect(stopCalls).toHaveLength(1);
+    expect(nativeRuntime.stop).toHaveBeenCalledTimes(1);
+    const afterStop = await phase();
+    expect(["failed", "stopped"]).toContain(afterStop);
+  });
+
+  it("missing response-body token stops the host once through the lifecycle pump", async () => {
+    const held = chromeHeldInstaller();
+    const responseBodyProject: RogatioProject = {
+      version: 2,
+      name: "Response body",
+      groups: [
+        {
+          id: "g1",
+          name: "g1",
+          rules: [
+            {
+              id: "body-res-1",
+              name: "body-res-1",
+              source: {
+                key: "host",
+                operator: "regex",
+                value: "^127\\.0\\.0\\.1$",
+              },
+              resourceTypes: ["main_frame"],
+              priority: 50,
+              type: "response-body",
+              responseBody: {
+                replacements: [{ pattern: "old", replacement: "new" }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const { app, stopCalls, phase } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: {
+        version: 2 as const,
+        activeProjectId: "p1",
+        projects: {
+          p1: {
+            id: "p1",
+            name: "Response body",
+            revision: 1,
+            createdAt: 1,
+            updatedAt: 1,
+            data: responseBodyProject,
+            enabledGroupIds: ["g1"],
+          },
+        },
+      },
+    });
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
+    expect(await phase()).not.toBe("started");
+  });
+});
+
+describe("stopNativeSession marker cleanup resilience", () => {
+  it("still calls nativeRuntime.stop when storage.local.set keeps rejecting", async () => {
+    const { stopNativeSession } = await import("../src/native-session.js");
+    const held = chromeHeldInstaller();
+    held.storage.set = async () => {
+      throw new Error("storage-reject");
+    };
+    const stopCalls: string[] = [];
+    const result = await stopNativeSession({
+      extensionId: "ext-test",
+      sessionId: "armed-session",
+      getProject: async () => null,
+      nativeRuntime: {
+        start: async () => ({ state: "started" as const }),
+        stop: async (sessionId: string) => {
+          stopCalls.push(sessionId);
+          return { state: "stopped" as const };
+        },
+        status: async () => ({ state: "stopped" as const }),
+        sendPolicy: async () => undefined,
+      },
+      bodyMarkers: {
+        api: held.api,
+        runtimeStripPathAvailable: false,
+      },
+    });
+    expect(stopCalls).toEqual(["armed-session"]);
+    expect(result).toEqual({ ok: true, state: "stopped" });
   });
 });
