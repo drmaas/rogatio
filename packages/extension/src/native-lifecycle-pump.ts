@@ -1,0 +1,427 @@
+import type { NativeRuntimePhase } from "@rogatio/browser-core";
+import type { ChromeApi } from "./chrome.js";
+import type { ExtensionDiagnostic } from "./diagnostics.js";
+import {
+  isNativeHostOriginForbiddenMessage,
+  nativeHostOriginMismatchMessage,
+} from "./extension-id.js";
+import {
+  type ExtensionNativePhase,
+  extensionPhase,
+  initialLifecycleState,
+  type LifecycleEffect,
+  type LifecycleEvent,
+  type LifecycleState,
+  reduceLifecycle,
+} from "./native-lifecycle.js";
+import type { NativeEnvelope, NativeEnvelopeInput } from "./native-session.js";
+import {
+  type NativeRuntimeConfig,
+  startNativeSession,
+  stopNativeSession,
+} from "./native-session.js";
+
+type ApplicationResponse =
+  | { readonly ok: true; readonly value?: unknown }
+  | { readonly ok: false; readonly diagnostic: ExtensionDiagnostic };
+
+import type { ExtensionDiagnosticCode } from "./diagnostics.js";
+
+type FailureFn = (
+  code: ExtensionDiagnosticCode,
+  extra?: Record<string, unknown>,
+) => ApplicationResponse;
+
+type DeferredStart = {
+  readonly resolve: (response: ApplicationResponse) => void;
+  readonly attempt: number;
+};
+
+type MailboxItem =
+  | { readonly kind: "event"; readonly event: LifecycleEvent }
+  | {
+      readonly kind: "stop";
+      readonly resolve: (response: ApplicationResponse) => void;
+    }
+  | {
+      readonly kind: "start";
+      readonly resolve: (response: ApplicationResponse) => void;
+    };
+
+export type NativeLifecyclePumpOptions = {
+  readonly extensionId: string;
+  readonly nativeRuntime: {
+    beginSession?(sessionId: string): Promise<{ readonly ok: boolean }>;
+    start(config: NativeRuntimeConfig): Promise<{
+      readonly state: NativeRuntimePhase | "unsupported";
+      readonly message?: string;
+      readonly proxy?: {
+        readonly host: string;
+        readonly port: number;
+        readonly responseBodyToken?: string;
+      };
+    }>;
+    stop(sessionId: string): Promise<{
+      readonly state: NativeRuntimePhase | "unsupported" | "stop-failed";
+    }>;
+    status(): Promise<{ readonly state: NativeRuntimePhase | "unsupported" }>;
+    sendPolicy(frames: Uint8Array[]): Promise<void>;
+    send?(
+      envelope: NativeEnvelopeInput,
+      timeoutMs?: number,
+    ): Promise<NativeEnvelope>;
+    lastConnectError?(): string | null;
+  };
+  readonly chromeApi?: ChromeApi;
+  readonly runtimeStripPathAvailable?: boolean;
+  readonly getLiveProject: () => Promise<{
+    data: unknown;
+    enabledGroupIds: readonly string[];
+    fileRoot?: string;
+  } | null>;
+  readonly afterStopSideEffects: () => Promise<void>;
+  readonly afterStartSuccess: () => Promise<ApplicationResponse>;
+  readonly failure: FailureFn;
+};
+
+export type NativeLifecyclePump = {
+  phase(): ExtensionNativePhase;
+  state(): LifecycleState;
+  runtimeError(): string | null;
+  setRuntimeError(message: string | null): void;
+  enqueueProjectChanged(): void;
+  handleStart(): Promise<ApplicationResponse>;
+  handleStop(): Promise<ApplicationResponse>;
+  handleStatus(): ApplicationResponse;
+};
+
+export function createNativeLifecyclePump(
+  options: NativeLifecyclePumpOptions,
+): NativeLifecyclePump {
+  let lifecycleState: LifecycleState = initialLifecycleState(true);
+  let nativeRuntimeError: string | null = null;
+  const mailbox: MailboxItem[] = [];
+  let pumpRunning = false;
+  let pendingStart: DeferredStart | null = null;
+  let pendingStartFailureCode: ExtensionDiagnosticCode | null = null;
+
+  function phase(): ExtensionNativePhase {
+    return extensionPhase(lifecycleState);
+  }
+
+  function isStartCancelled(attempt: number): boolean {
+    return (
+      lifecycleState.phase === "starting" &&
+      lifecycleState.attempt === attempt &&
+      lifecycleState.cancel
+    );
+  }
+
+  function bodyMarkers() {
+    return options.chromeApi === undefined
+      ? undefined
+      : {
+          api: options.chromeApi,
+          runtimeStripPathAvailable: options.runtimeStripPathAvailable === true,
+        };
+  }
+
+  async function resolvePendingStart(): Promise<void> {
+    if (!pendingStart) return;
+    if (lifecycleState.phase === "started") {
+      const deferred = pendingStart;
+      pendingStart = null;
+      deferred.resolve(await options.afterStartSuccess());
+      return;
+    }
+    if (lifecycleState.phase === "failed") {
+      const deferred = pendingStart;
+      const code =
+        pendingStartFailureCode ?? "extension.native-runtime-transition";
+      pendingStart = null;
+      pendingStartFailureCode = null;
+      deferred.resolve(
+        options.failure(code, {
+          reason:
+            nativeRuntimeError ??
+            "The native runtime failed before it could start.",
+        }),
+      );
+      return;
+    }
+    if (lifecycleState.phase === "stopped") {
+      const deferred = pendingStart;
+      const code =
+        pendingStartFailureCode ?? "extension.native-runtime-transition";
+      const error = nativeRuntimeError;
+      const failedStart = pendingStartFailureCode !== null || error !== null;
+      pendingStart = null;
+      pendingStartFailureCode = null;
+      deferred.resolve(
+        failedStart
+          ? options.failure(code, {
+              reason:
+                error ?? "The native runtime failed before it could start.",
+            })
+          : await options.afterStartSuccess(),
+      );
+    }
+  }
+
+  function spawnEffects(effects: readonly LifecycleEffect[]): void {
+    for (const effect of effects) {
+      if (effect.type === "runStart") {
+        void runStartEffect(effect.sessionId, effect.attempt);
+      } else {
+        void runStopEffect(effect.sessionId);
+      }
+    }
+  }
+
+  async function runStopEffect(sessionId: string): Promise<void> {
+    const stopResult = await stopNativeSession({
+      extensionId: options.extensionId,
+      sessionId,
+      nativeRuntime: options.nativeRuntime,
+      getProject: options.getLiveProject,
+      bodyMarkers: bodyMarkers(),
+    });
+    const outcome =
+      stopResult.state === "stop-failed" ? "stop-failed" : "stopped";
+    if (outcome === "stopped") {
+      await options.afterStopSideEffects();
+    }
+    enqueueEvent({
+      type: "StopSettled",
+      sessionId,
+      outcome,
+    });
+  }
+
+  function enqueueEvent(event: LifecycleEvent): void {
+    mailbox.push({ kind: "event", event });
+    void runPump();
+  }
+
+  async function runStartEffect(
+    sessionId: string,
+    attempt: number,
+  ): Promise<void> {
+    let hostTouched = false;
+    try {
+      if (isStartCancelled(attempt)) {
+        enqueueEvent({
+          type: "AttemptSettled",
+          attempt,
+          sessionId,
+          outcome: "not-ok",
+          hostTouched: false,
+        });
+        return;
+      }
+      const sessionResult = await startNativeSession({
+        extensionId: options.extensionId,
+        sessionId,
+        nativeRuntime: options.nativeRuntime,
+        isCancelled: () => isStartCancelled(attempt),
+        onHostArmed: () => {
+          if (isStartCancelled(attempt)) return;
+          enqueueEvent({ type: "HostArmed", attempt });
+        },
+        getProject: options.getLiveProject,
+        bodyMarkers: bodyMarkers(),
+      });
+      hostTouched = sessionResult.hostTouched;
+      if (isStartCancelled(attempt)) {
+        enqueueEvent({
+          type: "AttemptSettled",
+          attempt,
+          sessionId,
+          outcome: sessionResult.ok ? "ok" : "not-ok",
+          hostTouched,
+        });
+        return;
+      }
+      if (!sessionResult.ok) {
+        if (sessionResult.reason === "extension.native-host-origin-forbidden") {
+          pendingStartFailureCode = "extension.native-host-origin-forbidden";
+          nativeRuntimeError = nativeHostOriginMismatchMessage(
+            options.extensionId,
+          );
+        } else if (sessionResult.reason === "extension.native-host-missing") {
+          pendingStartFailureCode = "extension.native-host-missing";
+          nativeRuntimeError =
+            options.nativeRuntime.lastConnectError?.() ?? sessionResult.reason;
+        } else if (
+          sessionResult.reason === "extension.request-body-needs-trust"
+        ) {
+          pendingStartFailureCode = "extension.request-body-needs-trust";
+        } else {
+          pendingStartFailureCode = "extension.native-runtime-transition";
+          nativeRuntimeError =
+            options.nativeRuntime.lastConnectError?.() ?? sessionResult.reason;
+        }
+        enqueueEvent({
+          type: "AttemptSettled",
+          attempt,
+          sessionId,
+          outcome: "not-ok",
+          hostTouched: sessionResult.hostTouched,
+        });
+        return;
+      }
+      nativeRuntimeError = null;
+      enqueueEvent({
+        type: "AttemptSettled",
+        attempt,
+        sessionId,
+        outcome: "ok",
+        hostTouched: sessionResult.hostTouched,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (isNativeHostOriginForbiddenMessage(message)) {
+        nativeRuntimeError = nativeHostOriginMismatchMessage(
+          options.extensionId,
+        );
+        enqueueEvent({
+          type: "AttemptSettled",
+          attempt,
+          sessionId,
+          outcome: "throw",
+          hostTouched,
+        });
+        return;
+      }
+      nativeRuntimeError =
+        options.nativeRuntime.lastConnectError?.() ??
+        (error instanceof Error
+          ? error.message
+          : "The native runtime failed before it could start.");
+      enqueueEvent({
+        type: "AttemptSettled",
+        attempt,
+        sessionId,
+        outcome: "throw",
+        hostTouched,
+      });
+    }
+  }
+
+  async function runPump(): Promise<void> {
+    if (pumpRunning) return;
+    pumpRunning = true;
+    try {
+      while (mailbox.length > 0) {
+        const head = mailbox[0];
+        if (head.kind === "start" && lifecycleState.phase === "stopping") {
+          break;
+        }
+        mailbox.shift();
+
+        if (head.kind === "start") {
+          const result = reduceLifecycle(lifecycleState, { type: "Start" });
+          lifecycleState = result.state;
+          if (result.duplicateStart) {
+            head.resolve(
+              options.failure("extension.native-runtime-transition", {
+                reason:
+                  nativeRuntimeError ??
+                  "The native runtime is already starting or running.",
+              }),
+            );
+            spawnEffects(result.effects);
+            continue;
+          }
+          pendingStart = {
+            resolve: head.resolve,
+            attempt:
+              lifecycleState.phase === "starting" ? lifecycleState.attempt : -1,
+          };
+          spawnEffects(result.effects);
+          continue;
+        }
+
+        if (head.kind === "stop") {
+          const result = reduceLifecycle(lifecycleState, { type: "Stop" });
+          lifecycleState = result.state;
+          spawnEffects(result.effects);
+          if (result.stopResolved) {
+            head.resolve({ ok: true, value: {} });
+          }
+          continue;
+        }
+
+        const result = reduceLifecycle(lifecycleState, head.event);
+        lifecycleState = result.state;
+        spawnEffects(result.effects);
+
+        if (head.event.type === "AttemptSettled") {
+          const matchesAttempt =
+            pendingStart !== null &&
+            (pendingStart.attempt === head.event.attempt ||
+              pendingStart.attempt === -1);
+          if (
+            matchesAttempt &&
+            (lifecycleState.phase === "started" ||
+              lifecycleState.phase === "failed" ||
+              lifecycleState.phase === "stopped")
+          ) {
+            await resolvePendingStart();
+          }
+        }
+
+        if (head.event.type === "StopSettled") {
+          if (lifecycleState.phase === "starting" && pendingStart) {
+            pendingStart = {
+              ...pendingStart,
+              attempt: lifecycleState.attempt,
+            };
+          } else if (
+            pendingStart !== null &&
+            (lifecycleState.phase === "stopped" ||
+              lifecycleState.phase === "failed")
+          ) {
+            await resolvePendingStart();
+          }
+        }
+      }
+    } finally {
+      pumpRunning = false;
+      if (mailbox.length > 0) {
+        void runPump();
+      }
+    }
+  }
+
+  return {
+    phase,
+    state: () => lifecycleState,
+    runtimeError: () => nativeRuntimeError,
+    setRuntimeError: (message) => {
+      nativeRuntimeError = message;
+    },
+    enqueueProjectChanged() {
+      mailbox.push({ kind: "event", event: { type: "ProjectChanged" } });
+      void runPump();
+    },
+    handleStart(): Promise<ApplicationResponse> {
+      return new Promise((resolve) => {
+        mailbox.push({ kind: "start", resolve });
+        void runPump();
+      });
+    },
+    handleStop(): Promise<ApplicationResponse> {
+      return new Promise((resolve) => {
+        mailbox.push({ kind: "stop", resolve });
+        void runPump();
+      });
+    },
+    handleStatus(): ApplicationResponse {
+      return {
+        ok: true,
+        value: { nativeRuntimeState: { phase: phase() } },
+      };
+    },
+  };
+}

@@ -1,0 +1,456 @@
+import type { RogatioProject } from "@rogatio/schema";
+import { describe, expect, it, vi } from "vitest";
+import { createExtensionApplication } from "../src/service-worker.js";
+
+const project: RogatioProject = {
+  version: 2,
+  name: "Lifecycle",
+  groups: [
+    {
+      id: "g1",
+      name: "Group",
+      rules: [
+        {
+          id: "r1",
+          name: "Redirect",
+          source: {
+            key: "url",
+            operator: "regex",
+            value: "^https://example\\.com/(.*)$",
+          },
+          resourceTypes: ["main_frame"],
+          priority: 1,
+          type: "redirect",
+          redirect: { destination: "https://example.org/\\1" },
+        },
+      ],
+    },
+  ],
+};
+
+function initialStored() {
+  return {
+    version: 2 as const,
+    activeProjectId: "p1",
+    projects: {
+      p1: {
+        id: "p1",
+        name: "Lifecycle",
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        data: project,
+        enabledGroupIds: ["g1"],
+      },
+    },
+  };
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function createTestApp(
+  overrides: {
+    readonly beginSessionGate?: ReturnType<typeof createDeferred<void>>;
+    readonly projectSetGate?: ReturnType<typeof createDeferred<void>>;
+    readonly startGate?: ReturnType<typeof createDeferred<void>>;
+    readonly projectSetOk?: boolean;
+    readonly alreadyStarted?: boolean;
+    readonly stopResult?: { readonly state: "stopped" | "stop-failed" };
+    readonly beginSession?: (sessionId: string) => Promise<{ ok: boolean }>;
+  } = {},
+) {
+  let stored: unknown = initialStored();
+  const startCalls: unknown[] = [];
+  const stopCalls: string[] = [];
+  const sendCalls: Array<{ type: string; metadata: Record<string, unknown> }> =
+    [];
+  const nativeRuntime = {
+    beginSession: vi.fn(
+      overrides.beginSession ??
+        (async () => {
+          if (overrides.beginSessionGate) {
+            await overrides.beginSessionGate.promise;
+          }
+          return { ok: true as const };
+        }),
+    ),
+    start: vi.fn(async (config: unknown) => {
+      startCalls.push(config);
+      if (overrides.startGate) await overrides.startGate.promise;
+      return {
+        state: "started" as const,
+        proxy: { host: "127.0.0.1", port: 9 },
+      };
+    }),
+    stop: vi.fn(async (sessionId: string) => {
+      stopCalls.push(sessionId);
+      return overrides.stopResult ?? { state: "stopped" as const };
+    }),
+    status: vi.fn(async () => ({ state: "stopped" as const })),
+    sendPolicy: vi.fn(async () => undefined),
+    send: vi.fn(
+      async (envelope: { type: string; metadata: Record<string, unknown> }) => {
+        if (
+          envelope.type === "runtime.project.set" &&
+          overrides.projectSetGate
+        ) {
+          await overrides.projectSetGate.promise;
+        }
+        sendCalls.push({ type: envelope.type, metadata: envelope.metadata });
+        if (envelope.type === "runtime.check-directory") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.check-directory",
+            metadata: {
+              ok: true,
+              path: envelope.metadata.path,
+            },
+          };
+        }
+        if (envelope.type === "runtime.project.set") {
+          if (overrides.alreadyStarted) {
+            return {
+              protocol: "v1" as const,
+              type: "runtime.project.set",
+              metadata: { ok: false, error: "runtime.already-started" },
+            };
+          }
+          return {
+            protocol: "v1" as const,
+            type: "runtime.project.set",
+            metadata: {
+              ok: overrides.projectSetOk ?? true,
+              presetDigest: "digest",
+            },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true },
+        };
+      },
+    ),
+  };
+  const app = createExtensionApplication({
+    storage: {
+      read: async () => stored,
+      compareAndSwap: async (previous: unknown, next: unknown) => {
+        if (stored !== previous) return false;
+        stored = next;
+        return true;
+      },
+    },
+    installer: {
+      current: async () => [],
+      install: async () => ({ ok: true as const }),
+    },
+    extensionId: "ext-test",
+    nativeRuntime: nativeRuntime as never,
+    generateId: () => "p1",
+    now: () => 1,
+  });
+  async function phase() {
+    const state = await app.handle({
+      version: 1,
+      command: "get-native-runtime-status",
+    });
+    if (!state.ok) return "unknown";
+    return (state.value as { nativeRuntimeState: { phase: string } })
+      .nativeRuntimeState.phase;
+  }
+  return {
+    app,
+    nativeRuntime,
+    startCalls,
+    stopCalls,
+    sendCalls,
+    phase,
+    stored: () => stored,
+  };
+}
+
+describe("native start lifecycle", () => {
+  it("stop during repository read before starting used to be lost", async () => {
+    const beginSessionGate = createDeferred<void>();
+    const { app, nativeRuntime, phase } = createTestApp({ beginSessionGate });
+    const start = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("starting");
+    });
+    const stop = app.handle({
+      version: 1,
+      command: "stop-native-runtime",
+    });
+    await expect(stop).resolves.toMatchObject({ ok: true });
+    beginSessionGate.resolve();
+    await start;
+    expect(nativeRuntime.start).toHaveBeenCalledTimes(0);
+    expect(await phase()).toBe("stopped");
+  });
+
+  it("overlapping Start does not call nativeRuntime.start twice", async () => {
+    const startGate = createDeferred<void>();
+    const { app, nativeRuntime } = createTestApp({ startGate });
+    const first = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(() => {
+      expect(nativeRuntime.send).toHaveBeenCalled();
+    });
+    const second = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(second.ok).toBe(false);
+    startGate.resolve();
+    await first;
+    expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("stop while start() is in flight resolves and the late ok does not leave phase started", async () => {
+    const startGate = createDeferred<void>();
+    const { app, nativeRuntime, phase, stopCalls } = createTestApp({
+      startGate,
+    });
+    const start = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(() => {
+      expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
+    });
+    const stop = app.handle({
+      version: 1,
+      command: "stop-native-runtime",
+    });
+    await expect(stop).resolves.toMatchObject({ ok: true });
+    expect(stopCalls.length).toBeGreaterThan(0);
+    startGate.resolve();
+    await start;
+    expect(await phase()).toBe("stopped");
+  });
+
+  it("get-native-runtime-status does not copy adapter status over starting", async () => {
+    const projectSetGate = createDeferred<void>();
+    const { app } = createTestApp({ projectSetGate });
+    void app.handle({ version: 1, command: "start-native-runtime" });
+    const status = await vi.waitFor(async () => {
+      const response = await app.handle({
+        version: 1,
+        command: "get-native-runtime-status",
+      });
+      const current = response.ok
+        ? (response.value as { nativeRuntimeState: { phase: string } })
+            .nativeRuntimeState.phase
+        : "";
+      expect(current).toBe("starting");
+      return response;
+    });
+    expect(status.ok).toBe(true);
+    projectSetGate.resolve();
+  });
+
+  it("set-group-enabled while started stops that session and the next start sends the new enabledGroupIds", async () => {
+    const { app, nativeRuntime, sendCalls, stopCalls, phase } = createTestApp();
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    await app.handle({
+      version: 1,
+      command: "set-group-enabled",
+      projectId: "p1",
+      groupId: "g1",
+      enabled: false,
+    });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stopped");
+    });
+    expect(stopCalls.length).toBe(1);
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    const projectSets = sendCalls.filter(
+      (call) => call.type === "runtime.project.set",
+    );
+    expect(
+      projectSets[projectSets.length - 1]?.metadata.enabledGroupIds,
+    ).toEqual([]);
+    expect(nativeRuntime.start).toHaveBeenCalled();
+  });
+
+  it("select-project does not stop a started session", async () => {
+    const { app, phase, stopCalls } = createTestApp();
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    await app.handle({
+      version: 1,
+      command: "select-project",
+      projectId: "p1",
+    });
+    expect(await phase()).toBe("started");
+    expect(stopCalls).toHaveLength(0);
+  });
+
+  it("runtime.already-started fails the start before runtime.start", async () => {
+    const { app, nativeRuntime, phase } = createTestApp({
+      alreadyStarted: true,
+    });
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    expect(nativeRuntime.start).toHaveBeenCalledTimes(0);
+    expect(await phase()).toBe("stopped");
+  });
+
+  it("set-mock-file-root commits then stops and does not send runtime.set-file-root", async () => {
+    const { app, stopCalls, sendCalls, phase } = createTestApp();
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    await app.handle({
+      version: 1,
+      command: "set-mock-file-root",
+      projectId: "p1",
+      root: "/var/mocks",
+    });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stopped");
+    });
+    expect(stopCalls).toHaveLength(1);
+    expect(
+      sendCalls.some((call) => call.type === "runtime.set-file-root"),
+    ).toBe(false);
+  });
+
+  it("switch-project tears down a started native session", async () => {
+    const { app, phase, stopCalls } = createTestApp();
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    await app.handle({
+      version: 1,
+      command: "switch-project",
+      projectId: "p1",
+    });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stopped");
+    });
+    expect(stopCalls).toHaveLength(1);
+  });
+
+  it("start while stopping stays queued until stop settles", async () => {
+    const stopGate = createDeferred<void>();
+    const { app, phase, nativeRuntime } = createTestApp({
+      stopResult: { state: "stopped" },
+    });
+    nativeRuntime.stop.mockImplementation(async (_sessionId: string) => {
+      await stopGate.promise;
+      return { state: "stopped" as const };
+    });
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    void app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    void app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stopping");
+    });
+    stopGate.resolve();
+  });
+
+  it("stop during project.set after HostArmed stops the armed session", async () => {
+    const projectSetGate = createDeferred<void>();
+    const { app, phase, stopCalls, nativeRuntime } = createTestApp({
+      projectSetGate,
+    });
+    const start = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("starting");
+    });
+    await vi.waitFor(() => {
+      expect(nativeRuntime.beginSession).toHaveBeenCalled();
+    });
+    const stop = app.handle({
+      version: 1,
+      command: "stop-native-runtime",
+    });
+    await expect(stop).resolves.toMatchObject({ ok: true });
+    projectSetGate.resolve();
+    await start;
+    expect(stopCalls.length).toBeGreaterThan(0);
+    expect(await phase()).toBe("stopped");
+  });
+
+  it("cancelled start before host is touched never calls stop", async () => {
+    const beginSessionGate = createDeferred<void>();
+    const { app, stopCalls, phase } = createTestApp({ beginSessionGate });
+    const start = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("starting");
+    });
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    beginSessionGate.resolve();
+    await start;
+    expect(stopCalls).toHaveLength(0);
+  });
+
+  it("stop-failed leaves stop-failed until retry stop succeeds", async () => {
+    let stopAttempts = 0;
+    const { app, phase, nativeRuntime } = createTestApp();
+    nativeRuntime.stop.mockImplementation(async () => {
+      stopAttempts++;
+      return stopAttempts === 1
+        ? { state: "stop-failed" as const }
+        : { state: "stopped" as const };
+    });
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    void app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stop-failed");
+    });
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stopped");
+    });
+    expect(stopAttempts).toBeGreaterThanOrEqual(2);
+  });
+
+  it("Start from stop-failed chains stop then a new runStart", async () => {
+    let stopAttempts = 0;
+    const { app, phase, nativeRuntime } = createTestApp();
+    nativeRuntime.stop.mockImplementation(async () => {
+      stopAttempts++;
+      return stopAttempts === 1
+        ? { state: "stop-failed" as const }
+        : { state: "stopped" as const };
+    });
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    void app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stop-failed");
+    });
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    await vi.waitFor(async () => {
+      const current = await phase();
+      expect(current === "starting" || current === "started").toBe(true);
+    });
+    expect(stopAttempts).toBeGreaterThanOrEqual(2);
+    expect(nativeRuntime.start.mock.calls.length).toBeGreaterThanOrEqual(1);
+  });
+});

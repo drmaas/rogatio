@@ -109,7 +109,7 @@ describe("mock file root storage", () => {
           state: "started" as const,
           proxy: { host: "127.0.0.1", port: 9 },
         })),
-        stop: async () => ({ state: "stopped" as const }),
+        stop: async (_sessionId: string) => ({ state: "stopped" as const }),
         status: async () => ({ state: "stopped" as const }),
         sendPolicy: async () => undefined,
         send: async (envelope) => {
@@ -231,7 +231,7 @@ describe("mock file root storage", () => {
       },
       nativeRuntime: {
         start: vi.fn(async () => ({ state: "started" as const })),
-        stop: async () => ({ state: "stopped" as const }),
+        stop: async (_sessionId: string) => ({ state: "stopped" as const }),
         status: async () => ({ state: "stopped" as const }),
         sendPolicy: async () => undefined,
         send: async (envelope) => ({

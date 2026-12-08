@@ -115,7 +115,12 @@ async function createHash(
 
 export interface NativeSessionOptions {
   readonly extensionId: string;
+  /** Required for {@link startNativeSession} and {@link stopNativeSession}. */
+  readonly sessionId?: string;
+  readonly onHostArmed?: () => void;
+  readonly isCancelled?: () => boolean;
   readonly nativeRuntime: {
+    beginSession?(sessionId: string): Promise<{ readonly ok: boolean }>;
     start(config: NativeRuntimeConfig): Promise<{
       state: string;
       message?: string;
@@ -125,7 +130,7 @@ export interface NativeSessionOptions {
         readonly responseBodyToken?: string;
       };
     }>;
-    stop(): Promise<{ state: string }>;
+    stop(sessionId: string): Promise<{ state: string }>;
     status(): Promise<{ state: string }>;
     sendPolicy(frames: Uint8Array[]): Promise<void>;
     /**
@@ -288,14 +293,23 @@ function pacRoutesFromBodyOperations(
 export async function startNativeSession(
   options: NativeSessionOptions,
 ): Promise<
-  | { ok: true; sessionId: string; policyDigest: string }
-  | { ok: false; reason: string }
+  | { ok: true; sessionId: string; policyDigest: string; hostTouched: boolean }
+  | { ok: false; reason: string; hostTouched: boolean }
 > {
   console.log("[rogatio] startNativeSession: getting project");
+  const sessionId = options.sessionId;
+  if (sessionId === undefined || sessionId === "") {
+    return { ok: false, reason: "no-session-id", hostTouched: false };
+  }
+  let hostTouched = false;
   const project = await options.getProject();
+  if (options.isCancelled?.()) {
+    await rollbackBodyMarkers(options.bodyMarkers);
+    return { ok: false, reason: "cancelled", hostTouched };
+  }
   if (!project) {
     console.log("[rogatio] no project");
-    return { ok: false, reason: "no-project" };
+    return { ok: false, reason: "no-project", hostTouched };
   }
 
   console.log("[rogatio] building native policy");
@@ -309,7 +323,7 @@ export async function startNativeSession(
   if (!policyResult.ok) {
     console.log("[rogatio] policy build failed:", policyResult.reason);
     await rollbackBodyMarkers(options.bodyMarkers);
-    return { ok: false, reason: policyResult.reason };
+    return { ok: false, reason: policyResult.reason, hostTouched };
   }
 
   // Send project data to host for deferred project loading.
@@ -320,6 +334,23 @@ export async function startNativeSession(
   console.log("[rogatio] send available:", !!send);
   let presetDigest: string | undefined;
   if (send) {
+    const beginSession = options.nativeRuntime.beginSession;
+    if (beginSession) {
+      const armed = await beginSession(sessionId);
+      if (!armed.ok) {
+        await rollbackBodyMarkers(options.bodyMarkers);
+        return { ok: false, reason: "session-arm-failed", hostTouched };
+      }
+      options.onHostArmed?.();
+      if (options.isCancelled?.()) {
+        await rollbackBodyMarkers(options.bodyMarkers);
+        return { ok: false, reason: "cancelled", hostTouched };
+      }
+    }
+    if (options.isCancelled?.()) {
+      await rollbackBodyMarkers(options.bodyMarkers);
+      return { ok: false, reason: "cancelled", hostTouched };
+    }
     console.log("[rogatio] sending runtime.project.set");
     try {
       const projectSetResponse = await send({
@@ -334,6 +365,7 @@ export async function startNativeSession(
             : {}),
         },
       });
+      hostTouched = true;
       console.log(
         "[rogatio] project.set response:",
         JSON.stringify(projectSetResponse),
@@ -342,10 +374,7 @@ export async function startNativeSession(
       if (typeof projectSetResponse.metadata.presetDigest === "string") {
         presetDigest = projectSetResponse.metadata.presetDigest;
       }
-      if (
-        !projectSetResponse.metadata.ok &&
-        projectSetResponse.metadata.error !== "runtime.already-started"
-      ) {
+      if (!projectSetResponse.metadata.ok) {
         console.log(
           "[rogatio] project.set failed:",
           projectSetResponse.metadata.error,
@@ -356,16 +385,19 @@ export async function startNativeSession(
           reason: String(
             projectSetResponse.metadata.error ?? "project-set-failed",
           ),
+          hostTouched,
         };
       }
     } catch (error) {
       console.log("[rogatio] project.set exception:", error);
       await rollbackBodyMarkers(options.bodyMarkers);
-      return { ok: false, reason: stableStartFailureReason(error) };
+      return {
+        ok: false,
+        reason: stableStartFailureReason(error),
+        hostTouched,
+      };
     }
   }
-
-  const sessionId = crypto.randomUUID();
   const policyFrames = encodePolicy(policyResult.value);
 
   console.log("[rogatio] sending policy frames");
@@ -399,10 +431,18 @@ export async function startNativeSession(
     targetPolicy: { publicAllowed: true, localOrigins },
   };
 
+  if (options.isCancelled?.()) {
+    await rollbackBodyMarkers(options.bodyMarkers);
+    return { ok: false, reason: "cancelled", hostTouched };
+  }
   const startResult = await options.nativeRuntime.start(config);
   if (startResult.state !== "started") {
     await rollbackBodyMarkers(options.bodyMarkers);
-    return { ok: false, reason: startResult.message ?? "start-failed" };
+    return {
+      ok: false,
+      reason: startResult.message ?? "start-failed",
+      hostTouched,
+    };
   }
 
   await syncBodyMarkersAfterStart(
@@ -431,8 +471,8 @@ export async function startNativeSession(
     ) {
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "response-body-token-missing" };
+      await options.nativeRuntime.stop(sessionId);
+      return { ok: false, reason: "response-body-token-missing", hostTouched };
     }
     const installed = await installResponseBodyRedirects({
       api: redirectApi,
@@ -444,8 +484,8 @@ export async function startNativeSession(
     if (!installed.ok) {
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: installed.reason };
+      await options.nativeRuntime.stop(sessionId);
+      return { ok: false, reason: installed.reason, hostTouched };
     }
   }
 
@@ -466,8 +506,8 @@ export async function startNativeSession(
         await removeResponseBodyRedirects(redirectApi);
       }
       await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "mock-listener-unavailable" };
+      await options.nativeRuntime.stop(sessionId);
+      return { ok: false, reason: "mock-listener-unavailable", hostTouched };
     }
     let issued: readonly { ruleId?: unknown; token?: unknown }[] = [];
     try {
@@ -485,8 +525,8 @@ export async function startNativeSession(
       await clearMockRedirects(redirectApi);
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "mock-connect-failed" };
+      await options.nativeRuntime.stop(sessionId);
+      return { ok: false, reason: "mock-connect-failed", hostTouched };
     }
     const tokens = new Map<string, string>();
     for (const entry of issued) {
@@ -508,8 +548,8 @@ export async function startNativeSession(
       await clearMockRedirects(redirectApi);
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "mock-token-mismatch" };
+      await options.nativeRuntime.stop(sessionId);
+      return { ok: false, reason: "mock-token-mismatch", hostTouched };
     }
     const mockInstalled = await installMockRedirects({
       api: redirectApi,
@@ -521,8 +561,8 @@ export async function startNativeSession(
       await clearMockRedirects(redirectApi);
       await removeResponseBodyRedirects(redirectApi);
       await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: mockInstalled.reason };
+      await options.nativeRuntime.stop(sessionId);
+      return { ok: false, reason: mockInstalled.reason, hostTouched };
     }
     await mergeMockRedirectIndexEntries(
       redirectApi,
@@ -530,19 +570,34 @@ export async function startNativeSession(
     );
   }
 
-  return { ok: true, sessionId, policyDigest: config.policyDigest };
+  return {
+    ok: true,
+    sessionId,
+    policyDigest: config.policyDigest,
+    hostTouched,
+  };
 }
 
 export async function stopNativeSession(
   options: NativeSessionOptions,
-): Promise<{ ok: true } | { ok: false; reason: string }> {
+): Promise<
+  | { ok: true; state: "stopped" }
+  | { ok: false; reason: string; state: "stop-failed" }
+> {
   if (options.bodyMarkers !== undefined) {
     await clearMockRedirects(options.bodyMarkers.api);
     await removeResponseBodyRedirects(options.bodyMarkers.api);
   }
   await rollbackBodyMarkers(options.bodyMarkers);
-  await options.nativeRuntime.stop();
-  return { ok: true };
+  const sessionId = options.sessionId;
+  if (sessionId === undefined || sessionId === "") {
+    return { ok: false, reason: "no-session-id", state: "stop-failed" };
+  }
+  const stopped = await options.nativeRuntime.stop(sessionId);
+  if (stopped.state === "stop-failed") {
+    return { ok: false, reason: "stop-failed", state: "stop-failed" };
+  }
+  return { ok: true, state: "stopped" };
 }
 
 /**

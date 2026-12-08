@@ -66,9 +66,10 @@ describe("startNativeSession pacRoutes", () => {
     });
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start,
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => {
@@ -111,9 +112,10 @@ describe("startNativeSession pacRoutes", () => {
     const updateRules = vi.fn();
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start,
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => ({
@@ -200,9 +202,10 @@ describe("startNativeSession pacRoutes", () => {
     });
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start,
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => ({
@@ -228,9 +231,10 @@ describe("startNativeSession pacRoutes", () => {
     });
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start,
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => {
@@ -276,9 +280,10 @@ describe("startNativeSession pacRoutes", () => {
     );
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start,
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => {
@@ -356,12 +361,13 @@ describe("startNativeSession pacRoutes", () => {
   it("refuses response-body redirects when the listener token is missing", async () => {
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start: async () => ({
           state: "started" as const,
           proxy: { host: "127.0.0.1", port: 9 },
         }),
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => ({
@@ -450,6 +456,7 @@ describe("startNativeSession pacRoutes", () => {
     };
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start: async (config: { contentListener: boolean }) => {
           expect(config.contentListener).toBe(true);
@@ -458,7 +465,7 @@ describe("startNativeSession pacRoutes", () => {
             proxy: { host: "127.0.0.1", port: 9, responseBodyToken: token },
           };
         },
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => ({
@@ -510,12 +517,13 @@ describe("startNativeSession pacRoutes", () => {
     }> = [];
     const result = await startNativeSession({
       extensionId: "ext",
+      sessionId: "test-session",
       nativeRuntime: {
         start: async () => ({
           state: "started" as const,
           proxy: { host: "127.0.0.1", port: 9, responseBodyToken: token },
         }),
-        stop: async () => ({ state: "stopped" }),
+        stop: async (_sessionId: string) => ({ state: "stopped" }),
         status: async () => ({ state: "stopped" }),
         sendPolicy: async () => undefined,
         send: async (envelope) => ({
