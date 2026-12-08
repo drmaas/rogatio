@@ -795,14 +795,42 @@ describe("native start lifecycle", () => {
 
   it("late project.set after stop-failed does not call nativeRuntime.start", async () => {
     const projectSetGate = createDeferred<void>();
+    const projectSetReleased = createDeferred<void>();
     const startGate = createDeferred<void>();
     const sendPolicyGate = createDeferred<void>();
     let sendPolicyEntered = false;
     let stopAttempts = 0;
     const { app, nativeRuntime, phase } = createTestApp({
-      projectSetGate,
       startGate,
     });
+    nativeRuntime.send.mockImplementation(
+      async (envelope: { type: string; metadata: Record<string, unknown> }) => {
+        if (envelope.type === "runtime.project.set") {
+          await projectSetGate.promise;
+          projectSetReleased.resolve();
+          return {
+            protocol: "v1" as const,
+            type: "runtime.project.set",
+            metadata: { ok: true, presetDigest: "digest" },
+          };
+        }
+        if (envelope.type === "runtime.check-directory") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.check-directory",
+            metadata: {
+              ok: true,
+              path: envelope.metadata.path,
+            },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true },
+        };
+      },
+    );
     nativeRuntime.sendPolicy.mockImplementation(async () => {
       sendPolicyEntered = true;
       await sendPolicyGate.promise;
@@ -823,9 +851,43 @@ describe("native start lifecycle", () => {
     void app.handle({ version: 1, command: "stop-native-runtime" });
     await vi.waitFor(async () => expect(await phase()).toBe("stop-failed"));
     projectSetGate.resolve();
+    await projectSetReleased.promise;
     await start;
     expect(sendPolicyEntered).toBe(false);
     expect(nativeRuntime.start).toHaveBeenCalledTimes(0);
+  });
+
+  it("digest rejection after project.set stops the host once", async () => {
+    const digestSpy = vi
+      .spyOn(crypto.subtle, "digest")
+      .mockRejectedValue(new Error("digest-failed"));
+    try {
+      const { app, nativeRuntime, phase, stopCalls } = createTestApp();
+      const result = await app.handle({
+        version: 1,
+        command: "start-native-runtime",
+      });
+      expect(result.ok).toBe(false);
+      expect(digestSpy).toHaveBeenCalled();
+      expect(stopCalls).toHaveLength(1);
+      expect(nativeRuntime.start).toHaveBeenCalledTimes(0);
+      expect(await phase()).toBe("failed");
+    } finally {
+      digestSpy.mockRestore();
+    }
+  });
+
+  it("sendPolicy rejection after project.set stops the host once", async () => {
+    const { app, nativeRuntime, phase, stopCalls } = createTestApp();
+    nativeRuntime.sendPolicy.mockRejectedValue(new Error("send-policy-failed"));
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    expect(stopCalls).toHaveLength(1);
+    expect(nativeRuntime.start).toHaveBeenCalledTimes(0);
+    expect(await phase()).toBe("failed");
   });
 
   it("set-group-enabled while digest is pending does not call nativeRuntime.start", async () => {

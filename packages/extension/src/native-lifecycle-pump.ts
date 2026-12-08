@@ -344,7 +344,7 @@ export function createNativeLifecyclePump(
           attempt,
           sessionId,
           outcome: "throw",
-          hostTouched,
+          hostTouched: hostTouched || hostArmed,
         });
         return;
       }
@@ -358,7 +358,7 @@ export function createNativeLifecyclePump(
         attempt,
         sessionId,
         outcome: "throw",
-        hostTouched,
+        hostTouched: hostTouched || hostArmed,
       });
     }
   }
