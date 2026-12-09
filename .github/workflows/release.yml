@@ -73,8 +73,8 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # @semantic-release/npm runs `npm publish` with execa preferLocal from the
-      # repo root (usually Node's npm when pnpm leaves no root .bin/npm). Assert
-      # checks that resolved CLI is >= 11.5.1 for OIDC trusted publishing.
+      # repo root (Node's npm when no root .bin/npm). assert-release-toolchain.mjs
+      # checks that CLI is >= 11.5.1 and that the plugin's bundled `npm` dep is >= 12.0.0.
       - name: Assert release toolchain (Node and @semantic-release/npm npm)
         run: node scripts/assert-release-toolchain.mjs
 

@@ -6,19 +6,36 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { MINIMUM_NODE_VERSION } from "../../packages/runtime/src/doctor.js";
 
-async function publishNpmVersion(repoRoot: string): Promise<string> {
+const MIN_PUBLISH_CLI_NPM_VERSION = "11.5.1";
+const MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION = "12.0.0";
+
+async function semanticReleaseNpmPluginRoot(repoRoot: string): Promise<string> {
   const require = createRequire(join(repoRoot, "package.json"));
   const semanticReleaseRoot = join(require.resolve("semantic-release"), "..");
-  const npmPluginRoot = join(
+  return join(
     require.resolve("@semantic-release/npm", { paths: [semanticReleaseRoot] }),
     "..",
   );
+}
+
+async function publishCliNpmVersion(repoRoot: string): Promise<string> {
+  const npmPluginRoot = await semanticReleaseNpmPluginRoot(repoRoot);
+  const require = createRequire(join(repoRoot, "package.json"));
   const execaPath = require.resolve("execa", { paths: [npmPluginRoot] });
   const { execaSync } = await import(pathToFileURL(execaPath).href);
   return execaSync("npm", ["--version"], {
     cwd: repoRoot,
     preferLocal: true,
   }).stdout.trim();
+}
+
+async function bundledNpmVersion(repoRoot: string): Promise<string> {
+  const npmPluginRoot = await semanticReleaseNpmPluginRoot(repoRoot);
+  const require = createRequire(join(repoRoot, "package.json"));
+  const npmPkg = require.resolve("npm/package.json", {
+    paths: [npmPluginRoot],
+  });
+  return (require(npmPkg) as { version: string }).version;
 }
 
 const root = resolve(import.meta.dirname, "../..");
@@ -52,10 +69,45 @@ describe("semantic-release 26 release toolchain", () => {
     expect(release).toContain("assert-release-toolchain.mjs");
   });
 
+  it("locks publish CLI and bundled npm floors in release-toolchain-limits.mjs", async () => {
+    const limits = await readFile(
+      join(root, "scripts/release-toolchain-limits.mjs"),
+      "utf8",
+    );
+    expect(limits).toContain(
+      `MIN_PUBLISH_CLI_NPM_VERSION = "${MIN_PUBLISH_CLI_NPM_VERSION}"`,
+    );
+    expect(limits).toContain(
+      `MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION = "${MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION}"`,
+    );
+  });
+
+  it("routes assert-release-toolchain npm floors through release-toolchain-limits.mjs", async () => {
+    const assertScript = await readFile(
+      join(root, "scripts/assert-release-toolchain.mjs"),
+      "utf8",
+    );
+    expect(assertScript).toContain('from "./release-toolchain-limits.mjs"');
+    expect(assertScript).not.toMatch(/MIN_NPM_MAJOR\s*=\s*11/);
+    expect(assertScript).toContain("bundledNpmVersion");
+  });
+
   it.skipIf(!nodeOk)(
-    "assert-release-toolchain checks the npm CLI that npm publish would run",
+    "assert-release-toolchain checks publish-path npm and @semantic-release/npm bundled npm",
     async () => {
-      const publishNpm = await publishNpmVersion(root);
+      const publishNpm = await publishCliNpmVersion(root);
+      const bundledNpm = await bundledNpmVersion(root);
+      expect(
+        compareVersions(bundledNpm, MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION),
+      ).toBeGreaterThanOrEqual(0);
+      expect(
+        compareVersions(publishNpm, MIN_PUBLISH_CLI_NPM_VERSION),
+      ).toBeGreaterThanOrEqual(0);
+      expect(compareVersions(bundledNpm, "11.5.1")).toBeGreaterThanOrEqual(0);
+      expect(
+        compareVersions("11.99.99", MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION),
+      ).toBeLessThan(0);
+
       const result = spawnSync(
         process.execPath,
         ["scripts/assert-release-toolchain.mjs"],
@@ -63,6 +115,7 @@ describe("semantic-release 26 release toolchain", () => {
       );
       expect(result.status, result.stderr || result.stdout).toBe(0);
       expect(result.stdout).toContain(`publish npm ${publishNpm}`);
+      expect(result.stdout).toContain(`bundled npm ${bundledNpm}`);
     },
   );
 
