@@ -2,7 +2,7 @@ import type { NativeRuntimePhase } from "@rogatio/browser-core";
 import {
   isBlockStartWhileStoppingOrDraining,
   isStartFlightEndedDrainEnabled,
-} from "./native-lifecycle-guard-seams.js";
+} from "./native-lifecycle-guards.js";
 
 export type ExtensionNativePhase =
   | NativeRuntimePhase

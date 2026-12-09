@@ -14,7 +14,14 @@ import {
   type LifecycleState,
   reduceLifecycle,
 } from "./native-lifecycle.js";
-import { isSingleFlightMailboxGateEnabled } from "./native-lifecycle-guard-seams.js";
+import {
+  blockedPumpRescheduleCountForTest,
+  isLegacyBlockedStartPumpRescheduleEnabled,
+  isSchedulePumpOnStartFlightEndedEnabled,
+  isSingleFlightMailboxGateEnabled,
+  isStopPromotionAheadOfBlockedStartEnabled,
+  recordBlockedPumpRescheduleForTest,
+} from "./native-lifecycle-guards.js";
 import type { NativeEnvelope, NativeEnvelopeInput } from "./native-session.js";
 import {
   type NativeRuntimeConfig,
@@ -270,6 +277,18 @@ export function createNativeLifecyclePump(
     } else {
       mailbox.push(item);
     }
+    maybeSchedulePumpAfterEnqueue(event);
+  }
+
+  function maybeSchedulePumpAfterEnqueue(event: LifecycleEvent): void {
+    if (!isSchedulePumpOnStartFlightEndedEnabled()) {
+      if (
+        event.type === "AttemptSettled" ||
+        event.type === "StartFlightEnded"
+      ) {
+        return;
+      }
+    }
     schedulePump();
   }
 
@@ -391,6 +410,7 @@ export function createNativeLifecyclePump(
   async function runPump(): Promise<void> {
     if (pumpRunning) return;
     pumpRunning = true;
+    let blockedOnStart = false;
     try {
       while (mailbox.length > 0) {
         const head = mailbox[0];
@@ -401,8 +421,18 @@ export function createNativeLifecyclePump(
             mailbox.unshift(eventItem);
             continue;
           }
+          if (isStopPromotionAheadOfBlockedStartEnabled()) {
+            const stopIndex = mailbox.findIndex((item) => item.kind === "stop");
+            if (stopIndex > 0) {
+              const [stopItem] = mailbox.splice(stopIndex, 1);
+              mailbox.unshift(stopItem);
+              continue;
+            }
+          }
+          blockedOnStart = true;
           break;
         }
+        blockedOnStart = false;
         mailbox.shift();
 
         if (head.kind === "start") {
@@ -501,11 +531,24 @@ export function createNativeLifecyclePump(
     } finally {
       pumpRunning = false;
     }
-    if (mailbox.length > 0) {
-      queueMicrotask(() => {
-        schedulePump();
-      });
+    if (mailbox.length === 0) {
+      return;
     }
+    if (blockedOnStart) {
+      if (isLegacyBlockedStartPumpRescheduleEnabled()) {
+        const spins = blockedPumpRescheduleCountForTest();
+        recordBlockedPumpRescheduleForTest();
+        if (spins < 64) {
+          queueMicrotask(() => {
+            schedulePump();
+          });
+        }
+      }
+      return;
+    }
+    queueMicrotask(() => {
+      schedulePump();
+    });
   }
 
   return {

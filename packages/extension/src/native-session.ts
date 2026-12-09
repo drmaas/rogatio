@@ -21,7 +21,7 @@ import {
   mergeMockRedirectIndexEntries,
 } from "./match-index.js";
 import { installMockRedirects, removeMockRedirects } from "./mock-redirect.js";
-import { isStartCancelChecksEnabled } from "./native-lifecycle-guard-seams.js";
+import { isStartCancelChecksEnabled } from "./native-lifecycle-guards.js";
 import {
   installResponseBodyRedirects,
   removeResponseBodyRedirects,
