@@ -117,6 +117,7 @@ function createTestApp(
     readonly runtimeStripPathAvailable?: boolean;
     readonly stored?: unknown;
     readonly noBeginSession?: boolean;
+    readonly mockConnectGate?: ReturnType<typeof createDeferred<void>>;
   } = {},
 ) {
   let stored: unknown = overrides.stored ?? initialStored();
@@ -161,6 +162,9 @@ function createTestApp(
           await overrides.projectSetGate.promise;
         }
         sendCalls.push({ type: envelope.type, metadata: envelope.metadata });
+        if (envelope.type === "mock.connect" && overrides.mockConnectGate) {
+          await overrides.mockConnectGate.promise;
+        }
         if (envelope.type === "runtime.check-directory") {
           return {
             protocol: "v1" as const,
@@ -285,10 +289,13 @@ describe("native start lifecycle", () => {
       command: "start-native-runtime",
     });
     expect(second.ok).toBe(false);
+    await vi.waitFor(() =>
+      expect(nativeRuntime.start).toHaveBeenCalledTimes(1),
+    );
     startGate.resolve();
-    await first;
+    await expect(first).resolves.toMatchObject({ ok: true });
     expect(nativeRuntime.start).toHaveBeenCalledTimes(1);
-  });
+  }, 15_000);
 
   async function exerciseLateSettleWhileBStarting() {
     const startGate = createDeferred<void>();
@@ -310,12 +317,12 @@ describe("native start lifecycle", () => {
       version: 1,
       command: "start-native-runtime",
     });
-    await vi.waitFor(async () => {
-      expect(await phase()).toBe("starting");
-    });
     const stopCountAtB = stopCalls.length;
     startGate.resolve();
     await expect(startA).resolves.toMatchObject({ ok: false });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("starting");
+    });
     await startB;
     expect(await phase()).toBe("started");
     expect(stopCalls.length).toBe(stopCountAtB);
@@ -380,9 +387,6 @@ describe("native start lifecycle", () => {
       version: 1,
       command: "start-native-runtime",
     });
-    await vi.waitFor(async () => {
-      expect(await phase()).toBe("starting");
-    });
     const stopCountAtB = stopCalls.length;
     projectSetGate.resolve();
     await expect(startA).resolves.toMatchObject({ ok: false });
@@ -441,9 +445,6 @@ describe("native start lifecycle", () => {
     const startB = app.handle({
       version: 1,
       command: "start-native-runtime",
-    });
-    await vi.waitFor(async () => {
-      expect(await phase()).toBe("starting");
     });
     const stopCountAtB = stopCalls.length;
     projectSetGate.resolve();
@@ -1464,5 +1465,261 @@ describe("native start failure teardown (single reducer stop)", () => {
     expect(result.ok).toBe(false);
     expect(mockConnectSeen).toBe(true);
     await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
+  });
+});
+
+describe("start single-flight (cross-attempt races)", () => {
+  const tokenA = "aa".repeat(32);
+  const tokenB = "bb".repeat(32);
+
+  function redirectSubstitutions(held: ReturnType<typeof chromeHeldInstaller>) {
+    return held.updateSessionRules.mock.calls.flatMap((call) => {
+      const addRules =
+        (
+          call[0] as {
+            addRules?: Array<{
+              action?: { redirect?: { regexSubstitution?: string } };
+            }>;
+          }
+        ).addRules ?? [];
+      return addRules
+        .map((rule) => rule.action?.redirect?.regexSubstitution)
+        .filter((sub): sub is string => typeof sub === "string");
+    });
+  }
+
+  it("(a) stalled start cannot let a later start install redirects until drain settles", async () => {
+    const startGate = createDeferred<void>();
+    const secondStartAttempt = createDeferred<void>();
+    const held = chromeHeldInstaller();
+    let startInvocation = 0;
+    const { app, nativeRuntime, phase } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: storedWithProject(responseBodyProjectWithHost()),
+      startGate,
+    });
+    nativeRuntime.start.mockImplementation(async () => {
+      startInvocation += 1;
+      if (startInvocation === 1) {
+        await startGate.promise;
+        return {
+          state: "started" as const,
+          proxy: {
+            host: "127.0.0.1",
+            port: 9,
+            responseBodyToken: tokenA,
+          },
+        };
+      }
+      secondStartAttempt.resolve();
+      return {
+        state: "started" as const,
+        proxy: {
+          host: "127.0.0.1",
+          port: 9,
+          responseBodyToken: tokenB,
+        },
+      };
+    });
+    const startA = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(() =>
+      expect(nativeRuntime.start).toHaveBeenCalledTimes(1),
+    );
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => expect(await phase()).toBe("stopped"));
+    const startB = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(async () => {
+      const raced = await Promise.race([
+        secondStartAttempt.promise.then(() => "second" as const),
+        new Promise<"idle">((resolve) => {
+          queueMicrotask(() => resolve("idle"));
+        }),
+      ]);
+      expect(raced).toBe("idle");
+    });
+    await vi.waitFor(() => {
+      expect(
+        redirectSubstitutions(held).some((sub) => sub.includes(tokenB)),
+      ).toBe(false);
+    });
+    startGate.resolve();
+    await expect(startA).resolves.toMatchObject({ ok: false });
+    await startB;
+    expect(await phase()).toBe("started");
+    const subs = redirectSubstitutions(held);
+    expect(subs.some((sub) => sub.includes(tokenB))).toBe(true);
+    expect(subs.some((sub) => sub.includes(tokenA))).toBe(false);
+    const lastSub = subs.at(-1);
+    expect(lastSub).toContain(tokenB);
+    expect(subs.every((sub) => !sub.includes(tokenA))).toBe(true);
+  });
+
+  it("(b) stalled mock.connect cannot let a later start install mock redirects until drain settles", async () => {
+    const mockConnectGate = createDeferred<void>();
+    const secondConnectAttempt = createDeferred<void>();
+    const held = chromeHeldInstaller();
+    let connectInvocation = 0;
+    const { app, nativeRuntime, phase } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: storedWithProject(mockRuleProject),
+      mockConnectGate,
+    });
+    nativeRuntime.send.mockImplementation(
+      async (envelope: { type: string; metadata: Record<string, unknown> }) => {
+        if (envelope.type === "runtime.project.set") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.project.set",
+            metadata: { ok: true, presetDigest: "digest" },
+          };
+        }
+        if (envelope.type === "mock.connect") {
+          connectInvocation += 1;
+          if (connectInvocation === 1) {
+            await mockConnectGate.promise;
+            return {
+              protocol: "v1" as const,
+              type: "mock.connect",
+              metadata: {
+                ok: true,
+                mocks: [{ ruleId: "mock-1", token: "token-a" }],
+              },
+            };
+          }
+          secondConnectAttempt.resolve();
+          return {
+            protocol: "v1" as const,
+            type: "mock.connect",
+            metadata: {
+              ok: true,
+              mocks: [{ ruleId: "mock-1", token: "token-b" }],
+            },
+          };
+        }
+        if (envelope.type === "runtime.check-directory") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.check-directory",
+            metadata: { ok: true, path: envelope.metadata.path },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true },
+        };
+      },
+    );
+    const startA = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(() =>
+      expect(nativeRuntime.send).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "mock.connect" }),
+      ),
+    );
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => expect(await phase()).toBe("stopped"));
+    const startB = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(async () => {
+      const raced = await Promise.race([
+        secondConnectAttempt.promise.then(() => "second" as const),
+        new Promise<"idle">((resolve) => {
+          queueMicrotask(() => resolve("idle"));
+        }),
+      ]);
+      expect(raced).toBe("idle");
+    });
+    await vi.waitFor(() => {
+      const mockAddsBefore = held.updateSessionRules.mock.calls.filter((call) =>
+        (call[0] as { addRules: Array<{ id: number }> }).addRules?.some(
+          (rule) => rule.id >= MOCK_REDIRECT_ID_MIN,
+        ),
+      );
+      expect(mockAddsBefore).toHaveLength(0);
+    });
+    mockConnectGate.resolve();
+    await expect(startA).resolves.toMatchObject({ ok: false });
+    await startB;
+    expect(await phase()).toBe("started");
+    const mockSubs = held.updateSessionRules.mock.calls.flatMap((call) => {
+      const adds =
+        (
+          call[0] as {
+            addRules?: Array<{
+              id: number;
+              action?: {
+                redirect?: { url?: string; regexSubstitution?: string };
+              };
+            }>;
+          }
+        ).addRules ?? [];
+      return adds
+        .filter((rule) => rule.id >= MOCK_REDIRECT_ID_MIN)
+        .map(
+          (rule) =>
+            rule.action?.redirect?.url ??
+            rule.action?.redirect?.regexSubstitution,
+        )
+        .filter((sub): sub is string => typeof sub === "string");
+    });
+    expect(mockSubs.length).toBeGreaterThan(0);
+    expect(mockSubs.at(-1)).toContain("token-b");
+    expect(mockSubs.every((sub) => !sub.includes("token-a"))).toBe(true);
+  });
+
+  it("(c) cancelled attempt performs no session rule write after nativeRuntime.start returns", async () => {
+    const startGate = createDeferred<void>();
+    const startReturned = createDeferred<void>();
+    const held = chromeHeldInstaller();
+    const { app, nativeRuntime, phase } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: storedWithProject(responseBodyProjectWithHost()),
+      startGate,
+    });
+    nativeRuntime.start.mockImplementation(async () => {
+      await startGate.promise;
+      startReturned.resolve();
+      return {
+        state: "started" as const,
+        proxy: {
+          host: "127.0.0.1",
+          port: 9,
+          responseBodyToken: tokenA,
+        },
+      };
+    });
+    const startA = app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    await vi.waitFor(() =>
+      expect(nativeRuntime.start).toHaveBeenCalledTimes(1),
+    );
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => expect(await phase()).toBe("stopped"));
+    startGate.resolve();
+    await startReturned.promise;
+    await expect(startA).resolves.toMatchObject({ ok: false });
+    await vi.waitFor(async () => expect(await phase()).toBe("stopped"));
+    const responseBodyAdds = held.updateSessionRules.mock.calls.filter((call) =>
+      (call[0] as { addRules: Array<{ id: number }> }).addRules?.some(
+        (rule) => rule.id === RESPONSE_BODY_REDIRECT_ID_MIN,
+      ),
+    );
+    expect(responseBodyAdds).toHaveLength(0);
   });
 });

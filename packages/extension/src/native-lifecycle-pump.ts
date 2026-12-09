@@ -105,6 +105,27 @@ export function createNativeLifecyclePump(
   let pendingStart: DeferredStart | null = null;
   let pendingStartFailureCode: ExtensionDiagnosticCode | null = null;
   const abandonedAttempts = new Set<number>();
+  let activeStartFlight: {
+    readonly attempt: number;
+    readonly sessionId: string;
+  } | null = null;
+
+  function startMailboxBlocked(): boolean {
+    if (
+      lifecycleState.phase === "stopping" ||
+      lifecycleState.phase === "draining"
+    ) {
+      return true;
+    }
+    if (activeStartFlight === null) {
+      return false;
+    }
+    // A startNativeSession is still in flight: block minting a new attempt from
+    // stopped/failed, but still reject duplicate Starts while already starting.
+    return (
+      lifecycleState.phase !== "starting" && lifecycleState.phase !== "started"
+    );
+  }
 
   function phase(): ExtensionNativePhase {
     return extensionPhase(lifecycleState);
@@ -248,21 +269,23 @@ export function createNativeLifecyclePump(
     sessionId: string,
     attempt: number,
   ): Promise<void> {
+    activeStartFlight = { attempt, sessionId };
     let hostTouched = false;
     let hostArmed = false;
+    let sessionResult:
+      | Awaited<ReturnType<typeof startNativeSession>>
+      | undefined;
+    let threw = false;
+    let outcome: "ok" | "not-ok" | "throw" = "not-ok";
+    let settledHostTouched = false;
     try {
       if (isStartCancelled(attempt, sessionId)) {
         pendingStartFailureCode = "extension.native-runtime-transition";
-        enqueueEvent({
-          type: "AttemptSettled",
-          attempt,
-          sessionId,
-          outcome: "not-ok",
-          hostTouched: false,
-        });
+        outcome = "not-ok";
+        settledHostTouched = false;
         return;
       }
-      const sessionResult = await startNativeSession({
+      sessionResult = await startNativeSession({
         extensionId: options.extensionId,
         sessionId,
         nativeRuntime: options.nativeRuntime,
@@ -275,15 +298,10 @@ export function createNativeLifecyclePump(
         bodyMarkers: bodyMarkers(),
       });
       hostTouched = sessionResult.hostTouched;
+      settledHostTouched = sessionResult.hostTouched;
       if (isStartCancelled(attempt, sessionId)) {
         pendingStartFailureCode = "extension.native-runtime-transition";
-        enqueueEvent({
-          type: "AttemptSettled",
-          attempt,
-          sessionId,
-          outcome: sessionResult.ok ? "ok" : "not-ok",
-          hostTouched,
-        });
+        outcome = sessionResult.ok ? "ok" : "not-ok";
         return;
       }
       if (!sessionResult.ok) {
@@ -305,33 +323,17 @@ export function createNativeLifecyclePump(
           nativeRuntimeError =
             options.nativeRuntime.lastConnectError?.() ?? sessionResult.reason;
         }
-        enqueueEvent({
-          type: "AttemptSettled",
-          attempt,
-          sessionId,
-          outcome: "not-ok",
-          hostTouched: sessionResult.hostTouched,
-        });
+        outcome = "not-ok";
         return;
       }
       nativeRuntimeError = null;
-      enqueueEvent({
-        type: "AttemptSettled",
-        attempt,
-        sessionId,
-        outcome: "ok",
-        hostTouched: sessionResult.hostTouched,
-      });
+      outcome = "ok";
     } catch (error) {
+      threw = true;
       if (isStartCancelled(attempt, sessionId)) {
         pendingStartFailureCode = "extension.native-runtime-transition";
-        enqueueEvent({
-          type: "AttemptSettled",
-          attempt,
-          sessionId,
-          outcome: "not-ok",
-          hostTouched: hostArmed,
-        });
+        outcome = "not-ok";
+        settledHostTouched = hostArmed;
         return;
       }
       const message = error instanceof Error ? error.message : "";
@@ -339,26 +341,37 @@ export function createNativeLifecyclePump(
         nativeRuntimeError = nativeHostOriginMismatchMessage(
           options.extensionId,
         );
-        enqueueEvent({
-          type: "AttemptSettled",
-          attempt,
-          sessionId,
-          outcome: "throw",
-          hostTouched: hostTouched || hostArmed,
-        });
-        return;
+      } else {
+        nativeRuntimeError =
+          options.nativeRuntime.lastConnectError?.() ??
+          (error instanceof Error
+            ? error.message
+            : "The native runtime failed before it could start.");
       }
-      nativeRuntimeError =
-        options.nativeRuntime.lastConnectError?.() ??
-        (error instanceof Error
-          ? error.message
-          : "The native runtime failed before it could start.");
+      outcome = "throw";
+      settledHostTouched = hostTouched || hostArmed;
+    } finally {
+      const cancelled = isStartCancelled(attempt, sessionId);
+      const needsStop =
+        hostTouched &&
+        (cancelled ||
+          threw ||
+          sessionResult === undefined ||
+          !sessionResult.ok);
+      activeStartFlight = null;
       enqueueEvent({
         type: "AttemptSettled",
         attempt,
         sessionId,
-        outcome: "throw",
-        hostTouched: hostTouched || hostArmed,
+        outcome,
+        hostTouched: settledHostTouched,
+      });
+      enqueueEvent({
+        type: "StartFlightEnded",
+        attempt,
+        sessionId,
+        hostTouched,
+        needsStop,
       });
     }
   }
@@ -366,12 +379,16 @@ export function createNativeLifecyclePump(
   async function runPump(): Promise<void> {
     if (pumpRunning) return;
     pumpRunning = true;
-    let blockedOnStartWhileStopping = false;
     try {
       while (mailbox.length > 0) {
         const head = mailbox[0];
-        if (head.kind === "start" && lifecycleState.phase === "stopping") {
-          blockedOnStartWhileStopping = true;
+        if (head.kind === "start" && startMailboxBlocked()) {
+          const eventIndex = mailbox.findIndex((item) => item.kind === "event");
+          if (eventIndex > 0) {
+            const [eventItem] = mailbox.splice(eventIndex, 1);
+            mailbox.unshift(eventItem);
+            continue;
+          }
           break;
         }
         mailbox.shift();
@@ -472,7 +489,7 @@ export function createNativeLifecyclePump(
     } finally {
       pumpRunning = false;
     }
-    if (mailbox.length > 0 && !blockedOnStartWhileStopping) {
+    if (mailbox.length > 0) {
       queueMicrotask(() => {
         schedulePump();
       });

@@ -270,6 +270,18 @@ async function safeTeardownRedirectMarkers(
   await safeRollbackBodyMarkers(bodyMarkers);
 }
 
+type StartFailure = { ok: false; reason: string; hostTouched: boolean };
+
+async function failIfStartCancelled(
+  options: NativeSessionOptions,
+  hostTouched: boolean,
+  redirectApi?: ChromeApi,
+): Promise<StartFailure | null> {
+  if (!options.isCancelled?.()) return null;
+  await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
+  return { ok: false, reason: "cancelled", hostTouched };
+}
+
 async function syncBodyMarkersAfterStart(
   options: NativeSessionOptions,
   projectData: unknown,
@@ -480,6 +492,8 @@ export async function startNativeSession(
       return { ok: false, reason: "cancelled", hostTouched };
     }
     const startResult = await options.nativeRuntime.start(config);
+    let cancelled = await failIfStartCancelled(options, hostTouched);
+    if (cancelled !== null) return cancelled;
     if (startResult.state !== "started") {
       await rollbackBodyMarkers(options.bodyMarkers);
       return {
@@ -494,6 +508,8 @@ export async function startNativeSession(
       project.data,
       project.enabledGroupIds,
     );
+    cancelled = await failIfStartCancelled(options, hostTouched);
+    if (cancelled !== null) return cancelled;
 
     const proxy = startResult.proxy;
     const redirectApi = options.bodyMarkers?.api;
@@ -522,6 +538,8 @@ export async function startNativeSession(
           hostTouched,
         };
       }
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
       const installed = await installResponseBodyRedirects({
         api: redirectApi,
         operations: responseOps,
@@ -529,6 +547,8 @@ export async function startNativeSession(
         digest: presetDigest,
         token: responseBodyToken ?? "",
       });
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
       if (!installed.ok) {
         await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: installed.reason, hostTouched };
@@ -550,6 +570,8 @@ export async function startNativeSession(
         await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: "mock-listener-unavailable", hostTouched };
       }
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
       let issued: readonly { ruleId?: unknown; token?: unknown }[] = [];
       try {
         const connect = await send({
@@ -566,6 +588,8 @@ export async function startNativeSession(
         await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: "mock-connect-failed", hostTouched };
       }
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
       const tokens = new Map<string, string>();
       for (const entry of issued) {
         if (
@@ -589,12 +613,16 @@ export async function startNativeSession(
         await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: "mock-token-mismatch", hostTouched };
       }
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
       const mockInstalled = await installMockRedirects({
         api: redirectApi,
         rules: paired,
         port: proxy.port,
         digest: presetDigest,
       });
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
       if (!mockInstalled.ok) {
         await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: mockInstalled.reason, hostTouched };
@@ -603,7 +631,12 @@ export async function startNativeSession(
         redirectApi,
         paired.map((rule) => rule.operation),
       );
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
     }
+
+    cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+    if (cancelled !== null) return cancelled;
 
     return {
       ok: true,

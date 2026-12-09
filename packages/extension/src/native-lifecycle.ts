@@ -32,6 +32,13 @@ export type LifecycleEvent =
       readonly type: "StopSettled";
       readonly sessionId: string;
       readonly outcome: "stopped" | "stop-failed";
+    }
+  | {
+      readonly type: "StartFlightEnded";
+      readonly attempt: number;
+      readonly sessionId: string;
+      readonly hostTouched: boolean;
+      readonly needsStop: boolean;
     };
 
 export type LifecycleState =
@@ -53,6 +60,14 @@ export type LifecycleState =
       readonly recoverPhase?: "stopped" | "failed";
     }
   | {
+      /** Prior startNativeSession still in flight or its host cleanup stop pending. */
+      readonly phase: "draining";
+      readonly sessionId: string;
+      readonly attempt: number;
+      readonly awaitStop: boolean;
+      readonly recoverPhase?: "stopped" | "failed";
+    }
+  | {
       readonly phase: "stop-failed";
       readonly sessionId: string;
       readonly pendingStart: boolean;
@@ -70,6 +85,7 @@ export function initialLifecycleState(hasAdapter: boolean): LifecycleState {
 }
 
 export function extensionPhase(state: LifecycleState): ExtensionNativePhase {
+  if (state.phase === "draining") return "stopping";
   return state.phase;
 }
 
@@ -151,6 +167,28 @@ export function reduceLifecycle(
   state: LifecycleState,
   event: LifecycleEvent,
 ): LifecycleReduceResult {
+  if (event.type === "StartFlightEnded") {
+    if (!event.needsStop || !event.hostTouched) {
+      return { state, effects: [] };
+    }
+    if (state.phase === "draining" && state.attempt === event.attempt) {
+      return { state, effects: [] };
+    }
+    if (state.phase === "stopping" && state.sessionId === event.sessionId) {
+      return {
+        state: {
+          phase: "draining",
+          sessionId: event.sessionId,
+          attempt: event.attempt,
+          awaitStop: true,
+          recoverPhase: state.recoverPhase,
+        },
+        effects: [],
+      };
+    }
+    return { state, effects: [] };
+  }
+
   if (event.type === "AttemptSettled") {
     return settleAttempt(state, event);
   }
@@ -205,7 +243,7 @@ export function reduceLifecycle(
   }
 
   if (event.type === "Start") {
-    if (state.phase === "stopping") {
+    if (state.phase === "stopping" || state.phase === "draining") {
       return { state, effects: [] };
     }
     if (state.phase === "starting" || state.phase === "started") {
@@ -257,6 +295,24 @@ export function reduceLifecycle(
 
   if (event.type === "StopSettled") {
     const { sessionId, outcome } = event;
+    if (state.phase === "draining" && state.sessionId === sessionId) {
+      if (outcome === "stopped" && state.awaitStop) {
+        const nextPhase =
+          state.recoverPhase === "failed" ? "failed" : "stopped";
+        return { state: { phase: nextPhase }, effects: [] };
+      }
+      if (outcome === "stop-failed") {
+        return {
+          state: {
+            phase: "stop-failed",
+            sessionId,
+            pendingStart: false,
+          },
+          effects: [],
+        };
+      }
+      return { state, effects: [] };
+    }
     if (state.phase === "stopping" && state.sessionId === sessionId) {
       if (outcome === "stopped") {
         if (state.pendingStart) {
