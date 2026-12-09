@@ -1,5 +1,7 @@
 import type { RogatioProject } from "@rogatio/schema";
 import { describe, expect, it, vi } from "vitest";
+import { MOCK_REDIRECT_ID_MIN } from "../src/mock-redirect-ids.js";
+import { RESPONSE_BODY_REDIRECT_ID_MIN } from "../src/response-body-redirect.js";
 import { createExtensionApplication } from "../src/service-worker.js";
 import { chromeHeldInstaller } from "./dnr-harness.js";
 
@@ -114,6 +116,7 @@ function createTestApp(
     readonly chromeApi?: import("../src/chrome.js").ChromeApi;
     readonly runtimeStripPathAvailable?: boolean;
     readonly stored?: unknown;
+    readonly noBeginSession?: boolean;
   } = {},
 ) {
   let stored: unknown = overrides.stored ?? initialStored();
@@ -122,16 +125,19 @@ function createTestApp(
   const stopCalls: string[] = [];
   const sendCalls: Array<{ type: string; metadata: Record<string, unknown> }> =
     [];
+  const beginSessionImpl = vi.fn(
+    overrides.beginSession ??
+      (async () => {
+        if (overrides.beginSessionGate) {
+          await overrides.beginSessionGate.promise;
+        }
+        return { ok: true as const };
+      }),
+  );
   const nativeRuntime = {
-    beginSession: vi.fn(
-      overrides.beginSession ??
-        (async () => {
-          if (overrides.beginSessionGate) {
-            await overrides.beginSessionGate.promise;
-          }
-          return { ok: true as const };
-        }),
-    ),
+    ...(overrides.noBeginSession === true
+      ? {}
+      : { beginSession: beginSessionImpl }),
     start: vi.fn(async (config: unknown) => {
       startCalls.push(config);
       if (overrides.startGate) await overrides.startGate.promise;
@@ -1045,6 +1051,7 @@ describe("native start lifecycle", () => {
       chromeApi: held.api,
       runtimeStripPathAvailable: false,
       stored: initialStoredBody(),
+      noBeginSession: true,
     });
     const result = await app.handle({
       version: 1,
@@ -1124,7 +1131,111 @@ describe("native start lifecycle", () => {
   });
 });
 
+const mockRuleProject: RogatioProject = {
+  version: 2,
+  name: "Mock lifecycle",
+  groups: [
+    {
+      id: "g1",
+      name: "g1",
+      rules: [
+        {
+          id: "mock-1",
+          name: "mock-1",
+          source: { key: "url", operator: "regex", value: ".*" },
+          resourceTypes: ["main_frame"],
+          priority: 10,
+          type: "mock",
+          mock: { status: 200, body: "ok" },
+        },
+      ],
+    },
+  ],
+};
+
+function storedWithProject(data: RogatioProject) {
+  return {
+    version: 2 as const,
+    activeProjectId: "p1",
+    projects: {
+      p1: {
+        id: "p1",
+        name: data.name,
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        data,
+        enabledGroupIds: ["g1"],
+      },
+    },
+  };
+}
+
+function responseBodyProjectWithHost(): RogatioProject {
+  return {
+    version: 2,
+    name: "Response body install",
+    groups: [
+      {
+        id: "g1",
+        name: "g1",
+        rules: [
+          {
+            id: "body-res-1",
+            name: "body-res-1",
+            source: {
+              key: "host",
+              operator: "regex",
+              value: "^127\\.0\\.0\\.1$",
+            },
+            resourceTypes: ["main_frame"],
+            priority: 50,
+            type: "response-body",
+            responseBody: {
+              replacements: [{ pattern: "old", replacement: "new" }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+
 describe("stopNativeSession marker cleanup resilience", () => {
+  it("still removes response-body session rules when mock index write rejects", async () => {
+    const { stopNativeSession } = await import("../src/native-session.js");
+    const held = chromeHeldInstaller();
+    held.setSessionIds([MOCK_REDIRECT_ID_MIN, RESPONSE_BODY_REDIRECT_ID_MIN]);
+    held.storage.set = async () => {
+      throw new Error("storage-reject");
+    };
+    const stopCalls: string[] = [];
+    const result = await stopNativeSession({
+      extensionId: "ext-test",
+      sessionId: "armed-session",
+      getProject: async () => null,
+      nativeRuntime: {
+        start: async () => ({ state: "started" as const }),
+        stop: async (sessionId: string) => {
+          stopCalls.push(sessionId);
+          return { state: "stopped" as const };
+        },
+        status: async () => ({ state: "stopped" as const }),
+        sendPolicy: async () => undefined,
+      },
+      bodyMarkers: {
+        api: held.api,
+        runtimeStripPathAvailable: false,
+      },
+    });
+    const removals = held.updateSessionRules.mock.calls.flatMap(
+      (call) => (call[0] as { removeRuleIds: number[] }).removeRuleIds ?? [],
+    );
+    expect(removals).toContain(RESPONSE_BODY_REDIRECT_ID_MIN);
+    expect(stopCalls).toEqual(["armed-session"]);
+    expect(result).toEqual({ ok: true, state: "stopped" });
+  });
+
   it("still calls nativeRuntime.stop when storage.local.set keeps rejecting", async () => {
     const { stopNativeSession } = await import("../src/native-session.js");
     const held = chromeHeldInstaller();
@@ -1152,5 +1263,206 @@ describe("stopNativeSession marker cleanup resilience", () => {
     });
     expect(stopCalls).toEqual(["armed-session"]);
     expect(result).toEqual({ ok: true, state: "stopped" });
+  });
+});
+
+describe("native start failure teardown (single reducer stop)", () => {
+  it("response-body redirect install failure stops once", async () => {
+    const held = chromeHeldInstaller();
+    const baseUpdate = held.updateSessionRules.getMockImplementation();
+    held.updateSessionRules.mockImplementation(
+      async (payload: {
+        removeRuleIds: number[];
+        addRules: Array<{ id: number }>;
+      }) => {
+        const addsResponseBody = payload.addRules.some(
+          (rule) => rule.id === RESPONSE_BODY_REDIRECT_ID_MIN,
+        );
+        if (addsResponseBody) {
+          throw new Error("dnr-add-fail");
+        }
+        return baseUpdate?.(payload);
+      },
+    );
+    const { app, nativeRuntime, stopCalls } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: storedWithProject(responseBodyProjectWithHost()),
+      noBeginSession: true,
+    });
+    nativeRuntime.start.mockImplementation(async () => ({
+      state: "started" as const,
+      proxy: {
+        host: "127.0.0.1",
+        port: 9,
+        responseBodyToken: "ab".repeat(32),
+      },
+    }));
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
+  });
+
+  it("mock listener unavailable stops once", async () => {
+    const { app, stopCalls } = createTestApp({
+      stored: storedWithProject(mockRuleProject),
+      noBeginSession: true,
+    });
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
+  });
+
+  it("mock connect failure stops once", async () => {
+    const held = chromeHeldInstaller();
+    const { app, nativeRuntime, stopCalls } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: storedWithProject(mockRuleProject),
+      noBeginSession: true,
+    });
+    nativeRuntime.send.mockImplementation(
+      async (envelope: { type: string }) => {
+        if (envelope.type === "mock.connect") {
+          throw new Error("mock-connect-boom");
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true, presetDigest: "digest" },
+        };
+      },
+    );
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
+  });
+
+  it("mock token mismatch stops once", async () => {
+    const held = chromeHeldInstaller();
+    const { app, nativeRuntime, stopCalls } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: storedWithProject(mockRuleProject),
+      noBeginSession: true,
+    });
+    nativeRuntime.send.mockImplementation(
+      async (envelope: { type: string; metadata: Record<string, unknown> }) => {
+        if (envelope.type === "runtime.project.set") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.project.set",
+            metadata: { ok: true, presetDigest: "digest" },
+          };
+        }
+        if (envelope.type === "mock.connect") {
+          return {
+            protocol: "v1" as const,
+            type: "mock.connect",
+            metadata: { ok: true, mocks: [] },
+          };
+        }
+        if (envelope.type === "runtime.check-directory") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.check-directory",
+            metadata: {
+              ok: true,
+              path: envelope.metadata.path,
+            },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true },
+        };
+      },
+    );
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
+  });
+
+  it("mock redirect install failure stops once", async () => {
+    const held = chromeHeldInstaller();
+    const baseUpdate = held.updateSessionRules.getMockImplementation();
+    let mockConnectSeen = false;
+    held.updateSessionRules.mockImplementation(
+      async (payload: {
+        removeRuleIds: number[];
+        addRules: Array<{ id: number }>;
+      }) => {
+        const addsMock = payload.addRules.some(
+          (rule) => rule.id >= MOCK_REDIRECT_ID_MIN,
+        );
+        if (addsMock) {
+          throw new Error("mock-dnr-add-fail");
+        }
+        return baseUpdate?.(payload);
+      },
+    );
+    const { app, nativeRuntime, stopCalls } = createTestApp({
+      chromeApi: held.api,
+      runtimeStripPathAvailable: false,
+      stored: storedWithProject(mockRuleProject),
+      noBeginSession: true,
+    });
+    nativeRuntime.send.mockImplementation(
+      async (envelope: { type: string; metadata: Record<string, unknown> }) => {
+        if (envelope.type === "runtime.project.set") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.project.set",
+            metadata: { ok: true, presetDigest: "digest" },
+          };
+        }
+        if (envelope.type === "mock.connect") {
+          mockConnectSeen = true;
+          return {
+            protocol: "v1" as const,
+            type: "mock.connect",
+            metadata: {
+              ok: true,
+              mocks: [{ ruleId: "mock-1", token: "tok" }],
+            },
+          };
+        }
+        if (envelope.type === "runtime.check-directory") {
+          return {
+            protocol: "v1" as const,
+            type: "runtime.check-directory",
+            metadata: {
+              ok: true,
+              path: envelope.metadata.path,
+            },
+          };
+        }
+        return {
+          protocol: "v1" as const,
+          type: envelope.type,
+          metadata: { ok: true },
+        };
+      },
+    );
+    const result = await app.handle({
+      version: 1,
+      command: "start-native-runtime",
+    });
+    expect(result.ok).toBe(false);
+    expect(mockConnectSeen).toBe(true);
+    await vi.waitFor(() => expect(stopCalls).toHaveLength(1));
   });
 });

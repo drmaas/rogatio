@@ -1,7 +1,8 @@
 /**
  * Disabled state for the Start/Stop runtime sidebar controls.
- * Start is unavailable while a session is starting or running; Stop is
- * unavailable in every other phase.
+ * Start is unavailable while a session is starting or running; Stop stays
+ * available in `stopping` and `stop-failed` so the user can retry
+ * teardown after a failed stop.
  */
 export function runtimeControlDisabled(phase: string | undefined): {
   readonly start: boolean;

@@ -243,16 +243,31 @@ async function safeRollbackBodyMarkers(
   }
 }
 
-async function safeClearRedirectMarkers(
+async function safeClearMockRedirects(api: ChromeApi): Promise<void> {
+  try {
+    await clearMockRedirects(api);
+  } catch (error) {
+    console.log("[rogatio] clearMockRedirects failed:", error);
+  }
+}
+
+async function safeRemoveResponseBodyRedirects(api: ChromeApi): Promise<void> {
+  try {
+    await removeResponseBodyRedirects(api);
+  } catch (error) {
+    console.log("[rogatio] removeResponseBodyRedirects failed:", error);
+  }
+}
+
+async function safeTeardownRedirectMarkers(
+  redirectApi: ChromeApi | undefined,
   bodyMarkers: NativeSessionOptions["bodyMarkers"],
 ): Promise<void> {
-  if (bodyMarkers === undefined) return;
-  try {
-    await clearMockRedirects(bodyMarkers.api);
-    await removeResponseBodyRedirects(bodyMarkers.api);
-  } catch (error) {
-    console.log("[rogatio] redirect marker cleanup failed:", error);
+  if (redirectApi !== undefined) {
+    await safeClearMockRedirects(redirectApi);
+    await safeRemoveResponseBodyRedirects(redirectApi);
   }
+  await safeRollbackBodyMarkers(bodyMarkers);
 }
 
 async function syncBodyMarkersAfterStart(
@@ -499,8 +514,8 @@ export async function startNativeSession(
         (typeof responseBodyToken !== "string" ||
           responseBodyToken.length === 0)
       ) {
-        await removeResponseBodyRedirects(redirectApi);
-        await rollbackBodyMarkers(options.bodyMarkers);
+        await safeRemoveResponseBodyRedirects(redirectApi);
+        await safeRollbackBodyMarkers(options.bodyMarkers);
         return {
           ok: false,
           reason: "response-body-token-missing",
@@ -515,9 +530,7 @@ export async function startNativeSession(
         token: responseBodyToken ?? "",
       });
       if (!installed.ok) {
-        await removeResponseBodyRedirects(redirectApi);
-        await rollbackBodyMarkers(options.bodyMarkers);
-        await options.nativeRuntime.stop(sessionId);
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: installed.reason, hostTouched };
       }
     }
@@ -534,12 +547,7 @@ export async function startNativeSession(
         presetDigest === undefined ||
         send === undefined
       ) {
-        if (redirectApi !== undefined) {
-          await clearMockRedirects(redirectApi);
-          await removeResponseBodyRedirects(redirectApi);
-        }
-        await rollbackBodyMarkers(options.bodyMarkers);
-        await options.nativeRuntime.stop(sessionId);
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: "mock-listener-unavailable", hostTouched };
       }
       let issued: readonly { ruleId?: unknown; token?: unknown }[] = [];
@@ -555,10 +563,7 @@ export async function startNativeSession(
           ? (mocks as readonly { ruleId?: unknown; token?: unknown }[])
           : [];
       } catch {
-        await clearMockRedirects(redirectApi);
-        await removeResponseBodyRedirects(redirectApi);
-        await rollbackBodyMarkers(options.bodyMarkers);
-        await options.nativeRuntime.stop(sessionId);
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: "mock-connect-failed", hostTouched };
       }
       const tokens = new Map<string, string>();
@@ -581,10 +586,7 @@ export async function startNativeSession(
         return token === undefined ? [] : [{ operation, token }];
       });
       if (paired.length !== mockOps.length) {
-        await clearMockRedirects(redirectApi);
-        await removeResponseBodyRedirects(redirectApi);
-        await rollbackBodyMarkers(options.bodyMarkers);
-        await options.nativeRuntime.stop(sessionId);
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: "mock-token-mismatch", hostTouched };
       }
       const mockInstalled = await installMockRedirects({
@@ -594,10 +596,7 @@ export async function startNativeSession(
         digest: presetDigest,
       });
       if (!mockInstalled.ok) {
-        await clearMockRedirects(redirectApi);
-        await removeResponseBodyRedirects(redirectApi);
-        await rollbackBodyMarkers(options.bodyMarkers);
-        await options.nativeRuntime.stop(sessionId);
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
         return { ok: false, reason: mockInstalled.reason, hostTouched };
       }
       await mergeMockRedirectIndexEntries(
@@ -629,7 +628,10 @@ export async function stopNativeSession(
   | { ok: true; state: "stopped" }
   | { ok: false; reason: string; state: "stop-failed" }
 > {
-  await safeClearRedirectMarkers(options.bodyMarkers);
+  if (options.bodyMarkers !== undefined) {
+    await safeClearMockRedirects(options.bodyMarkers.api);
+    await safeRemoveResponseBodyRedirects(options.bodyMarkers.api);
+  }
   await safeRollbackBodyMarkers(options.bodyMarkers);
   const sessionId = options.sessionId;
   if (sessionId === undefined || sessionId === "") {
