@@ -21,6 +21,7 @@ import {
   mergeMockRedirectIndexEntries,
 } from "./match-index.js";
 import { installMockRedirects, removeMockRedirects } from "./mock-redirect.js";
+import { isStartCancelChecksEnabled } from "./native-lifecycle-guards.js";
 import {
   installResponseBodyRedirects,
   removeResponseBodyRedirects,
@@ -115,7 +116,12 @@ async function createHash(
 
 export interface NativeSessionOptions {
   readonly extensionId: string;
+  /** Required for {@link startNativeSession} and {@link stopNativeSession}. */
+  readonly sessionId?: string;
+  readonly onHostArmed?: () => void;
+  readonly isCancelled?: () => boolean;
   readonly nativeRuntime: {
+    beginSession?(sessionId: string): Promise<{ readonly ok: boolean }>;
     start(config: NativeRuntimeConfig): Promise<{
       state: string;
       message?: string;
@@ -125,7 +131,7 @@ export interface NativeSessionOptions {
         readonly responseBodyToken?: string;
       };
     }>;
-    stop(): Promise<{ state: string }>;
+    stop(sessionId: string): Promise<{ state: string }>;
     status(): Promise<{ state: string }>;
     sendPolicy(frames: Uint8Array[]): Promise<void>;
     /**
@@ -228,6 +234,58 @@ async function rollbackBodyMarkers(
   await removeSessionBodyMarkers(bodyMarkers.api);
 }
 
+async function safeRollbackBodyMarkers(
+  bodyMarkers: NativeSessionOptions["bodyMarkers"],
+): Promise<void> {
+  try {
+    await rollbackBodyMarkers(bodyMarkers);
+  } catch (error) {
+    console.log("[rogatio] rollbackBodyMarkers failed:", error);
+  }
+}
+
+async function safeClearMockRedirects(api: ChromeApi): Promise<void> {
+  try {
+    await clearMockRedirects(api);
+  } catch (error) {
+    console.log("[rogatio] clearMockRedirects failed:", error);
+  }
+}
+
+async function safeRemoveResponseBodyRedirects(api: ChromeApi): Promise<void> {
+  try {
+    await removeResponseBodyRedirects(api);
+  } catch (error) {
+    console.log("[rogatio] removeResponseBodyRedirects failed:", error);
+  }
+}
+
+async function safeTeardownRedirectMarkers(
+  redirectApi: ChromeApi | undefined,
+  bodyMarkers: NativeSessionOptions["bodyMarkers"],
+): Promise<void> {
+  if (redirectApi !== undefined) {
+    await safeClearMockRedirects(redirectApi);
+    await safeRemoveResponseBodyRedirects(redirectApi);
+  }
+  await safeRollbackBodyMarkers(bodyMarkers);
+}
+
+type StartFailure = { ok: false; reason: string; hostTouched: boolean };
+
+async function failIfStartCancelled(
+  options: NativeSessionOptions,
+  hostTouched: boolean,
+  redirectApi?: ChromeApi,
+): Promise<StartFailure | null> {
+  if (!isStartCancelChecksEnabled()) {
+    return null;
+  }
+  if (!options.isCancelled?.()) return null;
+  await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
+  return { ok: false, reason: "cancelled", hostTouched };
+}
+
 async function syncBodyMarkersAfterStart(
   options: NativeSessionOptions,
   projectData: unknown,
@@ -288,14 +346,23 @@ function pacRoutesFromBodyOperations(
 export async function startNativeSession(
   options: NativeSessionOptions,
 ): Promise<
-  | { ok: true; sessionId: string; policyDigest: string }
-  | { ok: false; reason: string }
+  | { ok: true; sessionId: string; policyDigest: string; hostTouched: boolean }
+  | { ok: false; reason: string; hostTouched: boolean }
 > {
   console.log("[rogatio] startNativeSession: getting project");
+  const sessionId = options.sessionId;
+  if (sessionId === undefined || sessionId === "") {
+    return { ok: false, reason: "no-session-id", hostTouched: false };
+  }
+  let hostTouched = false;
   const project = await options.getProject();
+  if (options.isCancelled?.()) {
+    await rollbackBodyMarkers(options.bodyMarkers);
+    return { ok: false, reason: "cancelled", hostTouched };
+  }
   if (!project) {
     console.log("[rogatio] no project");
-    return { ok: false, reason: "no-project" };
+    return { ok: false, reason: "no-project", hostTouched };
   }
 
   console.log("[rogatio] building native policy");
@@ -309,7 +376,7 @@ export async function startNativeSession(
   if (!policyResult.ok) {
     console.log("[rogatio] policy build failed:", policyResult.reason);
     await rollbackBodyMarkers(options.bodyMarkers);
-    return { ok: false, reason: policyResult.reason };
+    return { ok: false, reason: policyResult.reason, hostTouched };
   }
 
   // Send project data to host for deferred project loading.
@@ -320,8 +387,29 @@ export async function startNativeSession(
   console.log("[rogatio] send available:", !!send);
   let presetDigest: string | undefined;
   if (send) {
+    const beginSession = options.nativeRuntime.beginSession;
+    if (beginSession) {
+      const armed = await beginSession(sessionId);
+      if (!armed.ok) {
+        await rollbackBodyMarkers(options.bodyMarkers);
+        return { ok: false, reason: "session-arm-failed", hostTouched };
+      }
+      if (options.isCancelled?.()) {
+        await rollbackBodyMarkers(options.bodyMarkers);
+        return { ok: false, reason: "cancelled", hostTouched };
+      }
+      options.onHostArmed?.();
+    }
+    if (options.isCancelled?.()) {
+      await rollbackBodyMarkers(options.bodyMarkers);
+      return { ok: false, reason: "cancelled", hostTouched };
+    }
     console.log("[rogatio] sending runtime.project.set");
-    try {
+    hostTouched = true;
+  }
+
+  try {
+    if (send) {
       const projectSetResponse = await send({
         protocol: "v1",
         type: "runtime.project.set",
@@ -334,6 +422,10 @@ export async function startNativeSession(
             : {}),
         },
       });
+      if (options.isCancelled?.()) {
+        await rollbackBodyMarkers(options.bodyMarkers);
+        return { ok: false, reason: "cancelled", hostTouched };
+      }
       console.log(
         "[rogatio] project.set response:",
         JSON.stringify(projectSetResponse),
@@ -342,10 +434,7 @@ export async function startNativeSession(
       if (typeof projectSetResponse.metadata.presetDigest === "string") {
         presetDigest = projectSetResponse.metadata.presetDigest;
       }
-      if (
-        !projectSetResponse.metadata.ok &&
-        projectSetResponse.metadata.error !== "runtime.already-started"
-      ) {
+      if (!projectSetResponse.metadata.ok) {
         console.log(
           "[rogatio] project.set failed:",
           projectSetResponse.metadata.error,
@@ -356,193 +445,240 @@ export async function startNativeSession(
           reason: String(
             projectSetResponse.metadata.error ?? "project-set-failed",
           ),
+          hostTouched,
         };
       }
-    } catch (error) {
-      console.log("[rogatio] project.set exception:", error);
-      await rollbackBodyMarkers(options.bodyMarkers);
-      return { ok: false, reason: stableStartFailureReason(error) };
     }
-  }
+    const policyFrames = encodePolicy(policyResult.value);
 
-  const sessionId = crypto.randomUUID();
-  const policyFrames = encodePolicy(policyResult.value);
+    console.log("[rogatio] sending policy frames");
+    await options.nativeRuntime.sendPolicy(policyFrames);
 
-  console.log("[rogatio] sending policy frames");
-  await options.nativeRuntime.sendPolicy(policyFrames);
+    if (options.isCancelled?.()) {
+      await rollbackBodyMarkers(options.bodyMarkers);
+      return { ok: false, reason: "cancelled", hostTouched };
+    }
+    const policyDigest = await computeDigest(policyResult.value);
+    if (options.isCancelled?.()) {
+      await rollbackBodyMarkers(options.bodyMarkers);
+      return { ok: false, reason: "cancelled", hostTouched };
+    }
 
-  const policyDigest = await computeDigest(policyResult.value);
-
-  const policyOps = (policyResult.value as { operations?: unknown }).operations;
-  const operations = Array.isArray(policyOps)
-    ? (policyOps as RogatioOperation[])
-    : [];
-  const pacRoutes = pacRoutesFromBodyOperations(
-    operations,
-    project.enabledGroupIds,
-  );
-  const enabledGroups = new Set(project.enabledGroupIds);
-  const contentListener =
-    operations.some(
-      (op) => op.kind === "response-body" && enabledGroups.has(op.groupId),
-    ) ||
-    operations.some(
-      (op) => op.kind === "mock" && enabledGroups.has(op.groupId),
+    const policyOps = (policyResult.value as { operations?: unknown })
+      .operations;
+    const operations = Array.isArray(policyOps)
+      ? (policyOps as RogatioOperation[])
+      : [];
+    const pacRoutes = pacRoutesFromBodyOperations(
+      operations,
+      project.enabledGroupIds,
     );
+    const enabledGroups = new Set(project.enabledGroupIds);
+    const contentListener =
+      operations.some(
+        (op) => op.kind === "response-body" && enabledGroups.has(op.groupId),
+      ) ||
+      operations.some(
+        (op) => op.kind === "mock" && enabledGroups.has(op.groupId),
+      );
 
-  const config: NativeRuntimeConfig = {
-    sessionId,
-    policyDigest,
-    extensionId: options.extensionId,
-    pacRoutes,
-    contentListener,
-    targetPolicy: { publicAllowed: true, localOrigins },
-  };
+    const config: NativeRuntimeConfig = {
+      sessionId,
+      policyDigest,
+      extensionId: options.extensionId,
+      pacRoutes,
+      contentListener,
+      targetPolicy: { publicAllowed: true, localOrigins },
+    };
 
-  const startResult = await options.nativeRuntime.start(config);
-  if (startResult.state !== "started") {
-    await rollbackBodyMarkers(options.bodyMarkers);
-    return { ok: false, reason: startResult.message ?? "start-failed" };
-  }
+    if (options.isCancelled?.()) {
+      await rollbackBodyMarkers(options.bodyMarkers);
+      return { ok: false, reason: "cancelled", hostTouched };
+    }
+    const startResult = await options.nativeRuntime.start(config);
+    let cancelled = await failIfStartCancelled(options, hostTouched);
+    if (cancelled !== null) return cancelled;
+    if (startResult.state !== "started") {
+      await rollbackBodyMarkers(options.bodyMarkers);
+      return {
+        ok: false,
+        reason: startResult.message ?? "start-failed",
+        hostTouched,
+      };
+    }
 
-  await syncBodyMarkersAfterStart(
-    options,
-    project.data,
-    project.enabledGroupIds,
-  );
-
-  const proxy = startResult.proxy;
-  const redirectApi = options.bodyMarkers?.api;
-  if (
-    contentListener &&
-    redirectApi !== undefined &&
-    proxy !== undefined &&
-    typeof proxy.port === "number" &&
-    presetDigest !== undefined
-  ) {
-    const responseOps = operations.filter(
-      (op): op is Extract<RogatioOperation, { kind: "response-body" }> =>
-        op.kind === "response-body" && enabledGroups.has(op.groupId),
+    await syncBodyMarkersAfterStart(
+      options,
+      project.data,
+      project.enabledGroupIds,
     );
-    const responseBodyToken = proxy.responseBodyToken;
-    if (
-      responseOps.length > 0 &&
-      (typeof responseBodyToken !== "string" || responseBodyToken.length === 0)
-    ) {
-      await removeResponseBodyRedirects(redirectApi);
-      await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "response-body-token-missing" };
-    }
-    const installed = await installResponseBodyRedirects({
-      api: redirectApi,
-      operations: responseOps,
-      port: proxy.port,
-      digest: presetDigest,
-      token: responseBodyToken ?? "",
-    });
-    if (!installed.ok) {
-      await removeResponseBodyRedirects(redirectApi);
-      await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: installed.reason };
-    }
-  }
+    cancelled = await failIfStartCancelled(options, hostTouched);
+    if (cancelled !== null) return cancelled;
 
-  const mockOps = operations.filter(
-    (op): op is MockOperation =>
-      op.kind === "mock" && enabledGroups.has(op.groupId),
-  );
-  if (mockOps.length > 0) {
+    const proxy = startResult.proxy;
+    const redirectApi = options.bodyMarkers?.api;
     if (
-      redirectApi === undefined ||
-      proxy === undefined ||
-      typeof proxy.port !== "number" ||
-      presetDigest === undefined ||
-      send === undefined
+      contentListener &&
+      redirectApi !== undefined &&
+      proxy !== undefined &&
+      typeof proxy.port === "number" &&
+      presetDigest !== undefined
     ) {
-      if (redirectApi !== undefined) {
-        await clearMockRedirects(redirectApi);
-        await removeResponseBodyRedirects(redirectApi);
+      const responseOps = operations.filter(
+        (op): op is Extract<RogatioOperation, { kind: "response-body" }> =>
+          op.kind === "response-body" && enabledGroups.has(op.groupId),
+      );
+      const responseBodyToken = proxy.responseBodyToken;
+      if (
+        responseOps.length > 0 &&
+        (typeof responseBodyToken !== "string" ||
+          responseBodyToken.length === 0)
+      ) {
+        await safeRemoveResponseBodyRedirects(redirectApi);
+        await safeRollbackBodyMarkers(options.bodyMarkers);
+        return {
+          ok: false,
+          reason: "response-body-token-missing",
+          hostTouched,
+        };
       }
-      await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "mock-listener-unavailable" };
-    }
-    let issued: readonly { ruleId?: unknown; token?: unknown }[] = [];
-    try {
-      const connect = await send({
-        protocol: "v1",
-        type: "mock.connect",
-        timestamp: Date.now(),
-        metadata: {},
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
+      const installed = await installResponseBodyRedirects({
+        api: redirectApi,
+        operations: responseOps,
+        port: proxy.port,
+        digest: presetDigest,
+        token: responseBodyToken ?? "",
       });
-      const mocks = connect.metadata.mocks;
-      issued = Array.isArray(mocks)
-        ? (mocks as readonly { ruleId?: unknown; token?: unknown }[])
-        : [];
-    } catch {
-      await clearMockRedirects(redirectApi);
-      await removeResponseBodyRedirects(redirectApi);
-      await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "mock-connect-failed" };
-    }
-    const tokens = new Map<string, string>();
-    for (const entry of issued) {
-      if (typeof entry.ruleId !== "string" || typeof entry.token !== "string") {
-        tokens.clear();
-        break;
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
+      if (!installed.ok) {
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
+        return { ok: false, reason: installed.reason, hostTouched };
       }
-      if (tokens.has(entry.ruleId)) {
-        tokens.clear();
-        break;
-      }
-      tokens.set(entry.ruleId, entry.token);
     }
-    const paired = mockOps.flatMap((operation) => {
-      const token = tokens.get(operation.ruleId);
-      return token === undefined ? [] : [{ operation, token }];
-    });
-    if (paired.length !== mockOps.length) {
-      await clearMockRedirects(redirectApi);
-      await removeResponseBodyRedirects(redirectApi);
-      await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: "mock-token-mismatch" };
-    }
-    const mockInstalled = await installMockRedirects({
-      api: redirectApi,
-      rules: paired,
-      port: proxy.port,
-      digest: presetDigest,
-    });
-    if (!mockInstalled.ok) {
-      await clearMockRedirects(redirectApi);
-      await removeResponseBodyRedirects(redirectApi);
-      await rollbackBodyMarkers(options.bodyMarkers);
-      await options.nativeRuntime.stop();
-      return { ok: false, reason: mockInstalled.reason };
-    }
-    await mergeMockRedirectIndexEntries(
-      redirectApi,
-      paired.map((rule) => rule.operation),
-    );
-  }
 
-  return { ok: true, sessionId, policyDigest: config.policyDigest };
+    const mockOps = operations.filter(
+      (op): op is MockOperation =>
+        op.kind === "mock" && enabledGroups.has(op.groupId),
+    );
+    if (mockOps.length > 0) {
+      if (
+        redirectApi === undefined ||
+        proxy === undefined ||
+        typeof proxy.port !== "number" ||
+        presetDigest === undefined ||
+        send === undefined
+      ) {
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
+        return { ok: false, reason: "mock-listener-unavailable", hostTouched };
+      }
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
+      let issued: readonly { ruleId?: unknown; token?: unknown }[] = [];
+      try {
+        const connect = await send({
+          protocol: "v1",
+          type: "mock.connect",
+          timestamp: Date.now(),
+          metadata: {},
+        });
+        const mocks = connect.metadata.mocks;
+        issued = Array.isArray(mocks)
+          ? (mocks as readonly { ruleId?: unknown; token?: unknown }[])
+          : [];
+      } catch {
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
+        return { ok: false, reason: "mock-connect-failed", hostTouched };
+      }
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
+      const tokens = new Map<string, string>();
+      for (const entry of issued) {
+        if (
+          typeof entry.ruleId !== "string" ||
+          typeof entry.token !== "string"
+        ) {
+          tokens.clear();
+          break;
+        }
+        if (tokens.has(entry.ruleId)) {
+          tokens.clear();
+          break;
+        }
+        tokens.set(entry.ruleId, entry.token);
+      }
+      const paired = mockOps.flatMap((operation) => {
+        const token = tokens.get(operation.ruleId);
+        return token === undefined ? [] : [{ operation, token }];
+      });
+      if (paired.length !== mockOps.length) {
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
+        return { ok: false, reason: "mock-token-mismatch", hostTouched };
+      }
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
+      const mockInstalled = await installMockRedirects({
+        api: redirectApi,
+        rules: paired,
+        port: proxy.port,
+        digest: presetDigest,
+      });
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
+      if (!mockInstalled.ok) {
+        await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
+        return { ok: false, reason: mockInstalled.reason, hostTouched };
+      }
+      await mergeMockRedirectIndexEntries(
+        redirectApi,
+        paired.map((rule) => rule.operation),
+      );
+      cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+      if (cancelled !== null) return cancelled;
+    }
+
+    cancelled = await failIfStartCancelled(options, hostTouched, redirectApi);
+    if (cancelled !== null) return cancelled;
+
+    return {
+      ok: true,
+      sessionId,
+      policyDigest: config.policyDigest,
+      hostTouched,
+    };
+  } catch (error) {
+    console.log("[rogatio] startNativeSession exception:", error);
+    await safeRollbackBodyMarkers(options.bodyMarkers);
+    return {
+      ok: false,
+      reason: stableStartFailureReason(error),
+      hostTouched,
+    };
+  }
 }
 
 export async function stopNativeSession(
   options: NativeSessionOptions,
-): Promise<{ ok: true } | { ok: false; reason: string }> {
+): Promise<
+  | { ok: true; state: "stopped" }
+  | { ok: false; reason: string; state: "stop-failed" }
+> {
   if (options.bodyMarkers !== undefined) {
-    await clearMockRedirects(options.bodyMarkers.api);
-    await removeResponseBodyRedirects(options.bodyMarkers.api);
+    await safeClearMockRedirects(options.bodyMarkers.api);
+    await safeRemoveResponseBodyRedirects(options.bodyMarkers.api);
   }
-  await rollbackBodyMarkers(options.bodyMarkers);
-  await options.nativeRuntime.stop();
-  return { ok: true };
+  await safeRollbackBodyMarkers(options.bodyMarkers);
+  const sessionId = options.sessionId;
+  if (sessionId === undefined || sessionId === "") {
+    return { ok: false, reason: "no-session-id", state: "stop-failed" };
+  }
+  const stopped = await options.nativeRuntime.stop(sessionId);
+  if (stopped.state === "stop-failed") {
+    return { ok: false, reason: "stop-failed", state: "stop-failed" };
+  }
+  return { ok: true, state: "stopped" };
 }
 
 /**

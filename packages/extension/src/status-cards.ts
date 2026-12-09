@@ -48,6 +48,10 @@ export function resolveRuntimeStatusText(phase: string | undefined): string {
       return "unavailable on this platform";
     case "error":
       return "error";
+    case "stopping":
+      return "stopping";
+    case "stop-failed":
+      return "stop failed";
     default:
       return "stopped";
   }
@@ -109,6 +113,9 @@ export function resolveRuntimeRecoveryText(
   if ((phase ?? "stopped") === "unsupported") {
     return "This device cannot provide the capabilities required by the selected runtime rules. You can still edit and verify the project.";
   }
+  if ((phase ?? "stopped") === "stop-failed") {
+    return "The native host is still running. Click Stop runtime to try again, then Start runtime when it reports stopped.";
+  }
   return "Open Show diagnostics for the concrete host error. After correcting it, click Start runtime again.";
 }
 
@@ -117,7 +124,11 @@ export function shouldShowRuntimeDiagnostics(
   phase: string | undefined,
 ): boolean {
   const current = phase ?? "stopped";
-  return current === "failed" || current === "unsupported";
+  return (
+    current === "failed" ||
+    current === "unsupported" ||
+    current === "stop-failed"
+  );
 }
 
 /** AI card heading tone. Mirrors the sidebar mapping. */

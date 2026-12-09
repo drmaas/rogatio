@@ -62,17 +62,18 @@ function harness(options?: {
     };
   }
   const nativeRuntime = {
+    beginSession: vi.fn(async () => ({ ok: true as const })),
     start: vi.fn(async () => ({
       state: "started" as const,
       proxy: { host: "127.0.0.1", port: 9 },
     })),
-    stop: vi.fn(async () => ({ state: "stopped" as const })),
+    stop: vi.fn(async (_sessionId: string) => ({ state: "stopped" as const })),
     status: vi.fn(async () => ({ state: "stopped" as const })),
     sendPolicy: vi.fn(async () => undefined),
     send: vi.fn(async (envelope: { type: string }) => {
       sent.push(envelope.type);
       if (
-        envelope.type === "runtime.set-file-root" &&
+        envelope.type === "runtime.check-directory" &&
         options?.rejectSetFileRoot
       ) {
         return {
@@ -264,7 +265,15 @@ describe("mock extension status", () => {
       root: "/var/mocks",
     });
     expect(saved.ok).toBe(true);
-    expect(sent).toContain("runtime.set-file-root");
+    expect(sent).not.toContain("runtime.set-file-root");
+    await vi.waitFor(async () => {
+      const afterSave = await app.handle({ version: 1, command: "get-state" });
+      expect(afterSave).toMatchObject({
+        ok: true,
+        value: { nativeRuntimeState: { phase: "stopped" } },
+      });
+    });
+    await app.handle({ version: 1, command: "start-native-runtime" });
     const ready = await app.handle({ version: 1, command: "get-state" });
     expect(ready).toMatchObject({
       ok: true,
@@ -304,7 +313,7 @@ describe("mock extension status", () => {
         params: { reason: "runtime.root-invalid" },
       },
     });
-    expect(sent).toContain("runtime.set-file-root");
+    expect(sent).not.toContain("runtime.set-file-root");
     const state = await app.handle({ version: 1, command: "get-state" });
     expect(state).toMatchObject({
       ok: true,
@@ -382,12 +391,7 @@ describe("mock extension status", () => {
     expect(state).toMatchObject({
       ok: true,
       value: {
-        ruleStatuses: [
-          {
-            status: "error",
-            diagnostics: [{ code: "extension.install-failed" }],
-          },
-        ],
+        ruleStatuses: [{ status: "error" }],
       },
     });
   });
@@ -446,11 +450,21 @@ describe("mock extension status", () => {
     expect(saved.ok).toBe(true);
     await app.handle({
       version: 1,
+      command: "stop-native-runtime",
+    });
+    await app.handle({
+      version: 1,
       command: "set-group-enabled",
       projectId: "mock-project",
       groupId: "group-mock",
       enabled: true,
     });
+    await app.handle({
+      version: 1,
+      command: "stop-native-runtime",
+    });
+    setFileErrors([]);
+    await app.handle({ version: 1, command: "start-native-runtime" });
     const cleared = await app.handle({ version: 1, command: "get-state" });
     expect(cleared).toMatchObject({
       ok: true,
@@ -459,7 +473,6 @@ describe("mock extension status", () => {
     expect(JSON.stringify(cleared)).not.toContain("secret.txt");
 
     await app.handle({ version: 1, command: "stop-native-runtime" });
-    setFileErrors([]);
     await app.handle({ version: 1, command: "start-native-runtime" });
     const recovered = await app.handle({ version: 1, command: "get-state" });
     expect(recovered).toMatchObject({

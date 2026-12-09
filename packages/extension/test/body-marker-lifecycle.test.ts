@@ -110,10 +110,11 @@ function sessionOptions(overrides: {
   };
   return {
     extensionId: "test-ext",
+    sessionId: "test-session",
     nativeRuntime: {
       start:
         overrides.nativeStart ?? (async () => ({ state: "started" as const })),
-      stop: async () => ({ state: "stopped" as const }),
+      stop: async (_sessionId: string) => ({ state: "stopped" as const }),
       status: async () => ({ state: "stopped" as const }),
       sendPolicy: async () => {},
     },

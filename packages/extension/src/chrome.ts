@@ -25,6 +25,7 @@ export interface ChromeAction {
 
 export interface ChromePort {
   postMessage(message: unknown): void;
+  disconnect(): void;
   onMessage: {
     addListener(listener: (message: unknown) => void): void;
   };

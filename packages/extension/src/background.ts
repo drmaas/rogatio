@@ -40,7 +40,12 @@ function isNativeHostMissingError(error: unknown): boolean {
   return error instanceof NativeHostMissingError;
 }
 
-interface NativeRuntimeAdapter {
+export type NativeRuntimeStopPhase =
+  | NativeRuntimePhase
+  | "unsupported"
+  | "stop-failed";
+
+export interface NativeRuntimeAdapter {
   start(config: NativeRuntimeConfig): Promise<{
     state: NativeRuntimePhase | "unsupported";
     message?: string;
@@ -50,7 +55,8 @@ interface NativeRuntimeAdapter {
       readonly responseBodyToken?: string;
     };
   }>;
-  stop(): Promise<{ state: NativeRuntimePhase | "unsupported" }>;
+  beginSession(sessionId: string): Promise<{ readonly ok: boolean }>;
+  stop(sessionId: string): Promise<{ state: NativeRuntimeStopPhase }>;
   status(): Promise<{ state: NativeRuntimePhase | "unsupported" }>;
   sendPolicy(frames: Uint8Array[]): Promise<void>;
   send(
@@ -67,12 +73,13 @@ interface NativeRuntimeAdapter {
  * Control-plane methods (`start`/`stop`/`status`/`sendPolicy`) are thin shims;
  * the host is running once connected and receives lifecycle envelopes directly.
  */
-function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
+export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
   let port: ChromePort | null = null;
   let connected = false;
   let counter = 0;
   let lastConnectError: string | null = null;
   let pacInstalled = false;
+  let armedSessionId: string | null = null;
   const pending = new Map<string, (envelope: NativeEnvelope) => void>();
   const rejected = new Map<string, (reason: Error) => void>();
   const proxy = createProxyAdapter(api);
@@ -211,6 +218,7 @@ function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
       console.log("[rogatio] port disconnected:", disconnectError.message);
       connected = false;
       port = null;
+      armedSessionId = null;
       if (pacInstalled) {
         void proxy.clearPac().catch(() => undefined);
         pacInstalled = false;
@@ -362,7 +370,14 @@ function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
         };
       }
     },
-    async stop(): Promise<{ state: NativeRuntimePhase | "unsupported" }> {
+    async beginSession(sessionId: string): Promise<{ readonly ok: boolean }> {
+      if (armedSessionId !== null && armedSessionId !== sessionId) {
+        return { ok: false };
+      }
+      armedSessionId = sessionId;
+      return { ok: true };
+    },
+    async stop(sessionId: string): Promise<{ state: NativeRuntimeStopPhase }> {
       try {
         if (pacInstalled) {
           await proxy.clearPac();
@@ -371,21 +386,37 @@ function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
       } catch {
         // Best-effort PAC clear.
       }
-      if (port) {
-        try {
-          await send({
-            protocol: "v1",
-            type: "runtime.stop",
-            timestamp: Date.now(),
-            metadata: {},
-          });
-        } catch {
-          // The browser may already have disconnected the host.
+      if (!port || armedSessionId !== sessionId) {
+        if (armedSessionId === sessionId) {
+          armedSessionId = null;
         }
+        return { state: "stopped" };
       }
-      connected = false;
-      port = null;
-      return { state: "stopped" };
+      const activePort = port;
+      try {
+        const response = await send({
+          protocol: "v1",
+          type: "runtime.stop",
+          timestamp: Date.now(),
+          metadata: {},
+        });
+        if (response.metadata.ok !== true) {
+          return { state: "stop-failed" };
+        }
+        connected = false;
+        armedSessionId = null;
+        if (port === activePort) {
+          activePort.disconnect();
+        }
+        return { state: "stopped" };
+      } catch {
+        if (port === null) {
+          connected = false;
+          armedSessionId = null;
+          return { state: "stopped" };
+        }
+        return { state: "stop-failed" };
+      }
     },
     async status(): Promise<{ state: NativeRuntimePhase | "unsupported" }> {
       return { state: connected ? "started" : "stopped" };
