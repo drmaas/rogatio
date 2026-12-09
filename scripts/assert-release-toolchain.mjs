@@ -1,13 +1,25 @@
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  MIN_BUNDLED_NPM,
+  MIN_PUBLISH_CLI_NPM,
+  MIN_PUBLISH_CLI_NPM_VERSION,
+  MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION,
+} from "./release-toolchain-limits.mjs";
 
 const MIN_NODE_MAJOR = 26;
 const MIN_NODE_MINOR = 13;
 const MIN_NODE_PATCH = 0;
-const MIN_NPM_MAJOR = 11;
-const MIN_NPM_MINOR = 5;
-const MIN_NPM_PATCH = 1;
+
+function meetsFloor(version, { major, minor, patch }) {
+  const [leftMajor, leftMinor, leftPatch] = version.split(".").map(Number);
+  return (
+    leftMajor > major ||
+    (leftMajor === major &&
+      (leftMinor > minor || (leftMinor === minor && leftPatch >= patch)))
+  );
+}
 
 const [nodeMajor, nodeMinor, nodePatch] = process.versions.node
   .split(".")
@@ -39,21 +51,25 @@ const { stdout } = execaSync("npm", ["--version"], {
   cwd: repoRoot,
   preferLocal: true,
 });
-const npm = stdout.trim();
+const publishCliNpm = stdout.trim();
 
-const [npmMajor, npmMinor, npmPatch] = npm.split(".").map(Number);
-const npmOk =
-  npmMajor > MIN_NPM_MAJOR ||
-  (npmMajor === MIN_NPM_MAJOR &&
-    (npmMinor > MIN_NPM_MINOR ||
-      (npmMinor === MIN_NPM_MINOR && npmPatch >= MIN_NPM_PATCH)));
-if (!npmOk) {
+if (!meetsFloor(publishCliNpm, MIN_PUBLISH_CLI_NPM)) {
   console.error(
-    `npm publish CLI ${npm} is below ${MIN_NPM_MAJOR}.${MIN_NPM_MINOR}.${MIN_NPM_PATCH}`,
+    `npm publish CLI ${publishCliNpm} is below ${MIN_PUBLISH_CLI_NPM_VERSION}`,
+  );
+  process.exit(1);
+}
+
+const bundledNpmVersion = require(
+  require.resolve("npm/package.json", { paths: [npmPluginRoot] }),
+).version;
+if (!meetsFloor(bundledNpmVersion, MIN_BUNDLED_NPM)) {
+  console.error(
+    `@semantic-release/npm bundled npm ${bundledNpmVersion} is below ${MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION}`,
   );
   process.exit(1);
 }
 
 console.log(
-  `node ${process.version} publish npm ${npm} (preferLocal from repo root)`,
+  `node ${process.version} publish npm ${publishCliNpm} (preferLocal from repo root); @semantic-release/npm bundled npm ${bundledNpmVersion}`,
 );
