@@ -2,24 +2,19 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  effectiveFloorTriple,
   MIN_BUNDLED_NPM,
   MIN_PUBLISH_CLI_NPM,
   MIN_PUBLISH_CLI_NPM_VERSION,
   MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION,
+  meetsFloor,
+  RAISE_BUNDLED_NPM_ENV,
+  RAISE_PUBLISH_CLI_NPM_ENV,
 } from "./release-toolchain-limits.mjs";
 
 const MIN_NODE_MAJOR = 26;
 const MIN_NODE_MINOR = 13;
 const MIN_NODE_PATCH = 0;
-
-function meetsFloor(version, { major, minor, patch }) {
-  const [leftMajor, leftMinor, leftPatch] = version.split(".").map(Number);
-  return (
-    leftMajor > major ||
-    (leftMajor === major &&
-      (leftMinor > minor || (leftMinor === minor && leftPatch >= patch)))
-  );
-}
 
 const [nodeMajor, nodeMinor, nodePatch] = process.versions.node
   .split(".")
@@ -53,9 +48,14 @@ const { stdout } = execaSync("npm", ["--version"], {
 });
 const publishCliNpm = stdout.trim();
 
-if (!meetsFloor(publishCliNpm, MIN_PUBLISH_CLI_NPM)) {
+const publishFloor = effectiveFloorTriple(
+  MIN_PUBLISH_CLI_NPM,
+  MIN_PUBLISH_CLI_NPM_VERSION,
+  RAISE_PUBLISH_CLI_NPM_ENV,
+);
+if (!meetsFloor(publishCliNpm, publishFloor.triple)) {
   console.error(
-    `npm publish CLI ${publishCliNpm} is below ${MIN_PUBLISH_CLI_NPM_VERSION}`,
+    `npm publish CLI ${publishCliNpm} is below ${publishFloor.versionLabel}`,
   );
   process.exit(1);
 }
@@ -63,9 +63,14 @@ if (!meetsFloor(publishCliNpm, MIN_PUBLISH_CLI_NPM)) {
 const bundledNpmVersion = require(
   require.resolve("npm/package.json", { paths: [npmPluginRoot] }),
 ).version;
-if (!meetsFloor(bundledNpmVersion, MIN_BUNDLED_NPM)) {
+const bundledFloor = effectiveFloorTriple(
+  MIN_BUNDLED_NPM,
+  MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION,
+  RAISE_BUNDLED_NPM_ENV,
+);
+if (!meetsFloor(bundledNpmVersion, bundledFloor.triple)) {
   console.error(
-    `@semantic-release/npm bundled npm ${bundledNpmVersion} is below ${MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION}`,
+    `@semantic-release/npm bundled npm ${bundledNpmVersion} is below ${bundledFloor.versionLabel}`,
   );
   process.exit(1);
 }

@@ -8,6 +8,11 @@ import { MINIMUM_NODE_VERSION } from "../../packages/runtime/src/doctor.js";
 
 const MIN_PUBLISH_CLI_NPM_VERSION = "11.5.1";
 const MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION = "12.0.0";
+/** Must match scripts/release-toolchain-limits.mjs */
+const RAISE_PUBLISH_CLI_NPM_ENV =
+  "ROGATIO_ASSERT_RELEASE_TOOLCHAIN_RAISE_PUBLISH_CLI_NPM";
+const RAISE_BUNDLED_NPM_ENV =
+  "ROGATIO_ASSERT_RELEASE_TOOLCHAIN_RAISE_BUNDLED_NPM";
 
 async function semanticReleaseNpmPluginRoot(repoRoot: string): Promise<string> {
   const require = createRequire(join(repoRoot, "package.json"));
@@ -55,6 +60,21 @@ function compareVersions(version: string, minimum: string): number {
   return 0;
 }
 
+function raisedFloorAbove(version: string): string {
+  const [major] = version.split(".").map(Number);
+  return `${major + 1}.0.0`;
+}
+
+function runAssertReleaseToolchain(
+  env: Record<string, string | undefined> = {},
+) {
+  return spawnSync(process.execPath, ["scripts/assert-release-toolchain.mjs"], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
+}
+
 const nodeOk =
   compareVersions(process.versions.node, MINIMUM_NODE_VERSION) >= 0;
 
@@ -93,29 +113,55 @@ describe("semantic-release 26 release toolchain", () => {
   });
 
   it.skipIf(!nodeOk)(
-    "assert-release-toolchain checks publish-path npm and @semantic-release/npm bundled npm",
+    "assert-release-toolchain exits 0 when resolved npm versions meet real floors",
     async () => {
       const publishNpm = await publishCliNpmVersion(root);
       const bundledNpm = await bundledNpmVersion(root);
-      expect(
-        compareVersions(bundledNpm, MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION),
-      ).toBeGreaterThanOrEqual(0);
-      expect(
-        compareVersions(publishNpm, MIN_PUBLISH_CLI_NPM_VERSION),
-      ).toBeGreaterThanOrEqual(0);
-      expect(compareVersions(bundledNpm, "11.5.1")).toBeGreaterThanOrEqual(0);
-      expect(
-        compareVersions("11.99.99", MIN_SEMANTIC_RELEASE_BUNDLED_NPM_VERSION),
-      ).toBeLessThan(0);
-
-      const result = spawnSync(
-        process.execPath,
-        ["scripts/assert-release-toolchain.mjs"],
-        { cwd: root, encoding: "utf8" },
-      );
+      const result = runAssertReleaseToolchain();
       expect(result.status, result.stderr || result.stdout).toBe(0);
       expect(result.stdout).toContain(`publish npm ${publishNpm}`);
       expect(result.stdout).toContain(`bundled npm ${bundledNpm}`);
+    },
+  );
+
+  it.skipIf(!nodeOk)(
+    "assert-release-toolchain exits 1 when publish CLI npm is below a raised floor",
+    async () => {
+      const publishNpm = await publishCliNpmVersion(root);
+      const raised = raisedFloorAbove(publishNpm);
+      const result = runAssertReleaseToolchain({
+        [RAISE_PUBLISH_CLI_NPM_ENV]: raised,
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `npm publish CLI ${publishNpm} is below ${raised}`,
+      );
+    },
+  );
+
+  it.skipIf(!nodeOk)(
+    "assert-release-toolchain exits 1 when bundled npm is below a raised floor",
+    async () => {
+      const bundledNpm = await bundledNpmVersion(root);
+      const raised = raisedFloorAbove(bundledNpm);
+      const result = runAssertReleaseToolchain({
+        [RAISE_BUNDLED_NPM_ENV]: raised,
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `@semantic-release/npm bundled npm ${bundledNpm} is below ${raised}`,
+      );
+    },
+  );
+
+  it.skipIf(!nodeOk)(
+    "assert-release-toolchain ignores floor env overrides that would lower the real floors",
+    async () => {
+      const result = runAssertReleaseToolchain({
+        [RAISE_PUBLISH_CLI_NPM_ENV]: "1.0.0",
+        [RAISE_BUNDLED_NPM_ENV]: "1.0.0",
+      });
+      expect(result.status, result.stderr || result.stdout).toBe(0);
     },
   );
 
