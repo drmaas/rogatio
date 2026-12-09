@@ -1,4 +1,8 @@
 import type { NativeRuntimePhase } from "@rogatio/browser-core";
+import {
+  isBlockStartWhileStoppingOrDraining,
+  isStartFlightEndedDrainEnabled,
+} from "./native-lifecycle-guard-seams.js";
 
 export type ExtensionNativePhase =
   | NativeRuntimePhase
@@ -168,6 +172,9 @@ export function reduceLifecycle(
   event: LifecycleEvent,
 ): LifecycleReduceResult {
   if (event.type === "StartFlightEnded") {
+    if (!isStartFlightEndedDrainEnabled()) {
+      return { state, effects: [] };
+    }
     if (!event.needsStop || !event.hostTouched) {
       return { state, effects: [] };
     }
@@ -243,7 +250,10 @@ export function reduceLifecycle(
   }
 
   if (event.type === "Start") {
-    if (state.phase === "stopping" || state.phase === "draining") {
+    if (
+      isBlockStartWhileStoppingOrDraining() &&
+      (state.phase === "stopping" || state.phase === "draining")
+    ) {
       return { state, effects: [] };
     }
     if (state.phase === "starting" || state.phase === "started") {

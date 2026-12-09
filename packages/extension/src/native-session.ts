@@ -21,6 +21,7 @@ import {
   mergeMockRedirectIndexEntries,
 } from "./match-index.js";
 import { installMockRedirects, removeMockRedirects } from "./mock-redirect.js";
+import { isStartCancelChecksEnabled } from "./native-lifecycle-guard-seams.js";
 import {
   installResponseBodyRedirects,
   removeResponseBodyRedirects,
@@ -277,6 +278,9 @@ async function failIfStartCancelled(
   hostTouched: boolean,
   redirectApi?: ChromeApi,
 ): Promise<StartFailure | null> {
+  if (!isStartCancelChecksEnabled()) {
+    return null;
+  }
   if (!options.isCancelled?.()) return null;
   await safeTeardownRedirectMarkers(redirectApi, options.bodyMarkers);
   return { ok: false, reason: "cancelled", hostTouched };

@@ -14,6 +14,7 @@ import {
   type LifecycleState,
   reduceLifecycle,
 } from "./native-lifecycle.js";
+import { isSingleFlightMailboxGateEnabled } from "./native-lifecycle-guard-seams.js";
 import type { NativeEnvelope, NativeEnvelopeInput } from "./native-session.js";
 import {
   type NativeRuntimeConfig,
@@ -110,7 +111,14 @@ export function createNativeLifecyclePump(
     readonly sessionId: string;
   } | null = null;
 
+  function singleFlightMailboxGateEnabled(): boolean {
+    return isSingleFlightMailboxGateEnabled();
+  }
+
   function startMailboxBlocked(): boolean {
+    if (!singleFlightMailboxGateEnabled()) {
+      return false;
+    }
     if (
       lifecycleState.phase === "stopping" ||
       lifecycleState.phase === "draining"
@@ -269,7 +277,9 @@ export function createNativeLifecyclePump(
     sessionId: string,
     attempt: number,
   ): Promise<void> {
-    activeStartFlight = { attempt, sessionId };
+    if (singleFlightMailboxGateEnabled()) {
+      activeStartFlight = { attempt, sessionId };
+    }
     let hostTouched = false;
     let hostArmed = false;
     let sessionResult:
@@ -358,7 +368,9 @@ export function createNativeLifecyclePump(
           threw ||
           sessionResult === undefined ||
           !sessionResult.ok);
-      activeStartFlight = null;
+      if (singleFlightMailboxGateEnabled()) {
+        activeStartFlight = null;
+      }
       enqueueEvent({
         type: "AttemptSettled",
         attempt,
