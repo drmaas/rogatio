@@ -166,6 +166,7 @@ function createTestApp(
     }),
     status: vi.fn(async () => ({ state: "stopped" as const })),
     sendPolicy: vi.fn(async () => undefined),
+    lastConnectError: vi.fn((): string | null => null),
     send: vi.fn(
       async (envelope: { type: string; metadata: Record<string, unknown> }) => {
         if (
@@ -247,6 +248,14 @@ function createTestApp(
     return (state.value as { nativeRuntimeState: { phase: string } })
       .nativeRuntimeState.phase;
   }
+  async function runtimeError() {
+    const state = await app.handle({ version: 1, command: "get-state" });
+    if (!state.ok) return null;
+    return (
+      (state.value as { nativeRuntimeError?: string | null })
+        .nativeRuntimeError ?? null
+    );
+  }
   return {
     app,
     nativeRuntime,
@@ -254,6 +263,7 @@ function createTestApp(
     stopCalls,
     sendCalls,
     phase,
+    runtimeError,
     stored: () => stored,
     releaseRepositoryRead: () => {
       blockRepositoryRead = false;
@@ -625,7 +635,7 @@ describe("native start lifecycle", () => {
   });
 
   it("stopNativeSession throw settles stop-failed instead of hanging stopping", async () => {
-    const { app, phase, nativeRuntime } = createTestApp();
+    const { app, phase, nativeRuntime, runtimeError } = createTestApp();
     nativeRuntime.stop.mockRejectedValueOnce(new Error("stop threw"));
     await app.handle({ version: 1, command: "start-native-runtime" });
     expect(await phase()).toBe("started");
@@ -633,6 +643,26 @@ describe("native start lifecycle", () => {
     await vi.waitFor(async () => {
       expect(await phase()).toBe("stop-failed");
     });
+    const error = await runtimeError();
+    expect(error).not.toBeNull();
+    expect(error).toContain("stop threw");
+  });
+
+  it("stop-failed surfaces adapter lastConnectError in runtime diagnostics", async () => {
+    const { app, phase, nativeRuntime, runtimeError } = createTestApp();
+    nativeRuntime.lastConnectError.mockReturnValue(
+      "Native messaging host timed out before responding.",
+    );
+    nativeRuntime.stop.mockResolvedValueOnce({ state: "stop-failed" });
+    await app.handle({ version: 1, command: "start-native-runtime" });
+    expect(await phase()).toBe("started");
+    await app.handle({ version: 1, command: "stop-native-runtime" });
+    await vi.waitFor(async () => {
+      expect(await phase()).toBe("stop-failed");
+    });
+    const error = await runtimeError();
+    expect(error).not.toBeNull();
+    expect(error).toContain("timed out");
   });
 
   it("set-mock-file-root commits then stops and does not send runtime.set-file-root", async () => {
@@ -784,7 +814,7 @@ describe("native start lifecycle", () => {
 
   it("stop-failed leaves stop-failed until retry stop succeeds", async () => {
     let stopAttempts = 0;
-    const { app, phase, nativeRuntime } = createTestApp();
+    const { app, phase, nativeRuntime, runtimeError } = createTestApp();
     nativeRuntime.stop.mockImplementation(async () => {
       stopAttempts++;
       return stopAttempts === 1
@@ -796,10 +826,12 @@ describe("native start lifecycle", () => {
     await vi.waitFor(async () => {
       expect(await phase()).toBe("stop-failed");
     });
+    expect(await runtimeError()).not.toBeNull();
     await app.handle({ version: 1, command: "stop-native-runtime" });
     await vi.waitFor(async () => {
       expect(await phase()).toBe("stopped");
     });
+    expect(await runtimeError()).toBeNull();
     expect(stopAttempts).toBeGreaterThanOrEqual(2);
   });
 
