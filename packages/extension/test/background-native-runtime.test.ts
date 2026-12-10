@@ -128,6 +128,7 @@ describe("createNativeRuntimeAdapter", () => {
     port.stopThrows = true;
     const result = await adapter.stop("session-a");
     expect(result.state).toBe("stop-failed");
+    expect(adapter.lastConnectError()).toBe("post failed");
     expect(port.disconnect).toHaveBeenCalledTimes(0);
     expect(chrome.runtime.connectNative).toHaveBeenCalledTimes(1);
   });
@@ -153,9 +154,10 @@ describe("createNativeRuntimeAdapter", () => {
     const adapter = await loadAdapter();
     await warmPort(adapter);
     await adapter.beginSession("session-a");
-    port.stopMetadata = { ok: false };
+    port.stopMetadata = { ok: false, error: "runtime.stop-rejected" };
     const first = await adapter.stop("session-a");
     expect(first.state).toBe("stop-failed");
+    expect(adapter.lastConnectError()).toBe("runtime.stop-rejected");
     expect(port.disconnect).toHaveBeenCalledTimes(0);
     port.stopMetadata = { ok: true };
     const second = await adapter.stop("session-a");

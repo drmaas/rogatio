@@ -401,6 +401,12 @@ export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
           metadata: {},
         });
         if (response.metadata.ok !== true) {
+          const stopError =
+            typeof response.metadata.error === "string" &&
+            response.metadata.error.length > 0
+              ? response.metadata.error
+              : "runtime.stop-failed";
+          rememberConnectError(stopError);
           return { state: "stop-failed" };
         }
         connected = false;
@@ -409,12 +415,20 @@ export function createNativeRuntimeAdapter(): NativeRuntimeAdapter {
           activePort.disconnect();
         }
         return { state: "stopped" };
-      } catch {
+      } catch (error) {
         if (port === null) {
           connected = false;
           armedSessionId = null;
           return { state: "stopped" };
         }
+        const lastError = api.runtime.lastError?.message;
+        rememberConnectError(
+          error instanceof Error
+            ? error
+            : typeof lastError === "string" && lastError.length > 0
+              ? lastError
+              : "runtime.stop-failed",
+        );
         return { state: "stop-failed" };
       }
     },

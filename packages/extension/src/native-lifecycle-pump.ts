@@ -231,6 +231,16 @@ export function createNativeLifecyclePump(
     }
   }
 
+  function recordStopFailure(error: unknown, stopReason?: string): void {
+    const fromError =
+      error instanceof Error && error.message.length > 0 ? error.message : null;
+    nativeRuntimeError =
+      fromError ??
+      options.nativeRuntime.lastConnectError?.() ??
+      stopReason ??
+      "The native runtime failed to stop.";
+  }
+
   async function runStopEffect(sessionId: string): Promise<void> {
     try {
       const stopResult = await stopNativeSession({
@@ -243,14 +253,27 @@ export function createNativeLifecyclePump(
       const outcome =
         stopResult.state === "stop-failed" ? "stop-failed" : "stopped";
       if (outcome === "stopped") {
+        const recoveringStartFailure =
+          (lifecycleState.phase === "stopping" ||
+            lifecycleState.phase === "draining") &&
+          lifecycleState.recoverPhase === "failed";
+        if (!recoveringStartFailure) {
+          nativeRuntimeError = null;
+        }
         await options.afterStopSideEffects();
+      } else {
+        recordStopFailure(
+          undefined,
+          stopResult.ok === false ? stopResult.reason : undefined,
+        );
       }
       enqueueEvent({
         type: "StopSettled",
         sessionId,
         outcome,
       });
-    } catch {
+    } catch (error) {
+      recordStopFailure(error);
       enqueueEvent({
         type: "StopSettled",
         sessionId,
