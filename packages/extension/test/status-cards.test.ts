@@ -96,6 +96,23 @@ describe("resolveRuntimeRecoveryText", () => {
     ).toContain("Project details");
   });
 
+  it("tells a stop-failed user to retry Stop, whatever the error says", () => {
+    for (const error of [
+      "Native messaging host timed out before responding.",
+      "Specified native messaging host not found.",
+      "native-host-missing",
+      "not in allowed_origins",
+      "certificate trust lost",
+      null,
+    ]) {
+      const text = resolveRuntimeRecoveryText("stop-failed", error);
+      expect(text, String(error)).toContain("Click Stop runtime to try again");
+      expect(text, String(error)).not.toContain("install command");
+      expect(text, String(error)).not.toContain("Install the host");
+      expect(text, String(error)).not.toContain("Re-pin the host");
+    }
+  });
+
   it("covers unsupported without a concrete error", () => {
     expect(resolveRuntimeRecoveryText("unsupported", null)).toContain(
       "cannot provide the capabilities",

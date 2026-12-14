@@ -90,6 +90,12 @@ export function resolveRuntimeRecoveryText(
   phase: string | undefined,
   runtimeError: string | null,
 ): string {
+  // A failed Stop means the host may still be running, so the next step is to
+  // retry Stop. Its error text often mentions "host" (a native messaging
+  // timeout), which must not send the user to re-install or re-pin it.
+  if ((phase ?? "stopped") === "stop-failed") {
+    return "The native host may still be running. Click Stop runtime to try again, then Start runtime when it reports stopped.";
+  }
   const error = (runtimeError ?? "").toLowerCase();
   if (error.includes("runtime.root-invalid")) {
     return "The mock files folder must be a full path to a folder that exists. Set it under Project details.";
@@ -112,9 +118,6 @@ export function resolveRuntimeRecoveryText(
   }
   if ((phase ?? "stopped") === "unsupported") {
     return "This device cannot provide the capabilities required by the selected runtime rules. You can still edit and verify the project.";
-  }
-  if ((phase ?? "stopped") === "stop-failed") {
-    return "The native host is still running. Click Stop runtime to try again, then Start runtime when it reports stopped.";
   }
   return "Open Show diagnostics for the concrete host error. After correcting it, click Start runtime again.";
 }
