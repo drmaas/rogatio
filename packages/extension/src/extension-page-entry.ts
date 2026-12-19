@@ -51,6 +51,7 @@ import {
   resolveRuntimeStatusClass,
   resolveRuntimeStatusText,
   resolveRuntimeTone,
+  runtimeNeedsWorkspaceAttention,
   shouldShowRuntimeDiagnostics,
 } from "./status-cards.js";
 import {
@@ -1548,7 +1549,7 @@ function renderShell(): void {
   const runtimePhase = state.nativeRuntimeState?.phase ?? "stopped";
   if (
     activeTab === "workspace" &&
-    (runtimePhase === "failed" || runtimePhase === "unsupported")
+    runtimeNeedsWorkspaceAttention(runtimePhase)
   ) {
     const guidance = document.createElement("section");
     guidance.className = "rogatio-runtime-guidance";

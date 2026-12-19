@@ -149,6 +149,28 @@ describe("dashboard runtime phases", () => {
     expect(section.querySelector("[data-runtime-recovery]")).not.toBeNull();
   });
 
+  it("uses error styling and diagnostics when stop-failed", () => {
+    const section = createDashboardSystemStatus(
+      dashboardInput({
+        phase: "stop-failed",
+        runtimeError: "Native messaging host timed out.",
+      }),
+    );
+    expect(startButton(section)?.disabled).toBe(false);
+    expect(stopButton(section)?.disabled).toBe(false);
+    expect(
+      section.querySelector("[data-native-runtime-state]")?.textContent,
+    ).toBe("Runtime status: stop failed");
+    const statusLine = section.querySelector("[data-native-runtime-state]");
+    expect(statusLine?.classList.contains("rogatio-runtime-failed")).toBe(true);
+    expect(
+      section.querySelector('[data-command="show-diagnostics"]'),
+    ).not.toBeNull();
+    expect(
+      section.querySelector("[data-runtime-recovery]")?.textContent,
+    ).toContain("Click Stop runtime to try again");
+  });
+
   it("hides diagnostics entry on error phase (failed/unsupported only)", () => {
     const section = createDashboardSystemStatus(
       dashboardInput({ phase: "error", runtimeError: "something broke" }),
