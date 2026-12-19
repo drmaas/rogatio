@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   type AiCardInput,
+  resolveActiveProjectRuntimeLabel,
   resolveAiCard,
   resolveAiTone,
   resolveRuntimeRecoveryText,
   resolveRuntimeStatusClass,
   resolveRuntimeStatusText,
   resolveRuntimeTone,
+  runtimeNeedsWorkspaceAttention,
   shouldShowRuntimeDiagnostics,
 } from "../src/status-cards.js";
 
@@ -30,6 +32,7 @@ describe("resolveRuntimeStatusText", () => {
       "unavailable on this platform",
     );
     expect(resolveRuntimeStatusText("error")).toBe("error");
+    expect(resolveRuntimeStatusText("stop-failed")).toBe("stop failed");
     expect(resolveRuntimeStatusText("stopped")).toBe("stopped");
     expect(resolveRuntimeStatusText(undefined)).toBe("stopped");
   });
@@ -42,14 +45,16 @@ describe("resolveRuntimeTone", () => {
     expect(resolveRuntimeTone("error")).toBe("error");
     expect(resolveRuntimeTone("starting")).toBe("warn");
     expect(resolveRuntimeTone("stopped")).toBe("muted");
+    expect(resolveRuntimeTone("stop-failed")).toBe("error");
     expect(resolveRuntimeTone("unsupported")).toBe("muted");
     expect(resolveRuntimeTone(undefined)).toBe("muted");
   });
 });
 
 describe("shouldShowRuntimeDiagnostics", () => {
-  it("shows diagnostics only on failed/unsupported", () => {
+  it("shows diagnostics on failed, stop-failed, and unsupported", () => {
     expect(shouldShowRuntimeDiagnostics("failed")).toBe(true);
+    expect(shouldShowRuntimeDiagnostics("stop-failed")).toBe(true);
     expect(shouldShowRuntimeDiagnostics("unsupported")).toBe(true);
     expect(shouldShowRuntimeDiagnostics("started")).toBe(false);
     expect(shouldShowRuntimeDiagnostics("starting")).toBe(false);
@@ -70,10 +75,51 @@ describe("resolveRuntimeStatusClass", () => {
       "rogatio-runtime-starting",
     );
     expect(resolveRuntimeStatusClass("stopped")).toBe("rogatio-runtime-idle");
+    expect(resolveRuntimeStatusClass("stop-failed")).toBe(
+      "rogatio-runtime-failed",
+    );
     expect(resolveRuntimeStatusClass("unsupported")).toBe(
       "rogatio-runtime-idle",
     );
     expect(resolveRuntimeStatusClass(undefined)).toBe("rogatio-runtime-idle");
+  });
+});
+
+describe("resolveActiveProjectRuntimeLabel", () => {
+  it("maps active-project phases including stop-failed", () => {
+    expect(resolveActiveProjectRuntimeLabel("started", true)).toBe(
+      "Active Runtime",
+    );
+    expect(resolveActiveProjectRuntimeLabel("failed", true)).toBe(
+      "Runtime failed",
+    );
+    expect(resolveActiveProjectRuntimeLabel("error", true)).toBe(
+      "Runtime failed",
+    );
+    expect(resolveActiveProjectRuntimeLabel("stop-failed", true)).toBe(
+      "Runtime failed",
+    );
+    expect(resolveActiveProjectRuntimeLabel("unsupported", true)).toBe(
+      "Runtime unavailable",
+    );
+    expect(resolveActiveProjectRuntimeLabel("starting", true)).toBe(
+      "Runtime starting",
+    );
+    expect(resolveActiveProjectRuntimeLabel("stopped", true)).toBe("Idle");
+    expect(resolveActiveProjectRuntimeLabel("stop-failed", false)).toBe("Idle");
+  });
+});
+
+describe("runtimeNeedsWorkspaceAttention", () => {
+  it("is true for failed, stop-failed, and unsupported only", () => {
+    expect(runtimeNeedsWorkspaceAttention("failed")).toBe(true);
+    expect(runtimeNeedsWorkspaceAttention("stop-failed")).toBe(true);
+    expect(runtimeNeedsWorkspaceAttention("unsupported")).toBe(true);
+    expect(runtimeNeedsWorkspaceAttention("started")).toBe(false);
+    expect(runtimeNeedsWorkspaceAttention("starting")).toBe(false);
+    expect(runtimeNeedsWorkspaceAttention("stopped")).toBe(false);
+    expect(runtimeNeedsWorkspaceAttention("error")).toBe(false);
+    expect(runtimeNeedsWorkspaceAttention(undefined)).toBe(false);
   });
 });
 
