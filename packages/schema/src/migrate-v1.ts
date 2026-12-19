@@ -3,8 +3,7 @@ import type { RogatioProject, RogatioRule, SourceCondition } from "./types.js";
 import { PROJECT_VERSION } from "./types.js";
 
 export type MigrationNoticeCode =
-  | "migration.possible-scope-widen"
-  | "migration.initiator-policy";
+  "migration.possible-scope-widen" | "migration.initiator-policy";
 
 export interface MigrationNotice {
   readonly code: MigrationNoticeCode;

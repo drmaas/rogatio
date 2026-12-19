@@ -5,10 +5,7 @@ import {
 } from "./native-lifecycle-guards.js";
 
 export type ExtensionNativePhase =
-  | NativeRuntimePhase
-  | "unsupported"
-  | "stopping"
-  | "stop-failed";
+  NativeRuntimePhase | "unsupported" | "stopping" | "stop-failed";
 
 export type LifecycleEffect =
   | {
