@@ -63,7 +63,8 @@ export function resolveRuntimeTone(
 ): "ok" | "error" | "warn" | "muted" {
   const current = phase ?? "stopped";
   if (current === "started") return "ok";
-  if (current === "failed" || current === "error") return "error";
+  if (current === "failed" || current === "error" || current === "stop-failed")
+    return "error";
   if (current === "starting") return "warn";
   return "muted";
 }
@@ -75,7 +76,7 @@ export function resolveRuntimeTone(
 export function resolveRuntimeStatusClass(phase: string | undefined): string {
   const current = phase ?? "stopped";
   if (current === "started") return "rogatio-runtime-running";
-  if (current === "failed" || current === "error")
+  if (current === "failed" || current === "error" || current === "stop-failed")
     return "rogatio-runtime-failed";
   if (current === "starting") return "rogatio-runtime-starting";
   return "rogatio-runtime-idle";
@@ -122,7 +123,7 @@ export function resolveRuntimeRecoveryText(
   return "Open Show diagnostics for the concrete host error. After correcting it, click Start runtime again.";
 }
 
-/** Diagnostics entry shows only on failed/unsupported. */
+/** Diagnostics entry shows on failed, stop-failed, and unsupported. */
 export function shouldShowRuntimeDiagnostics(
   phase: string | undefined,
 ): boolean {
@@ -132,6 +133,33 @@ export function shouldShowRuntimeDiagnostics(
     current === "unsupported" ||
     current === "stop-failed"
   );
+}
+
+/** Workspace main-area "Runtime needs attention" guidance for bad runtime phases. */
+export function runtimeNeedsWorkspaceAttention(
+  phase: string | undefined,
+): boolean {
+  const current = phase ?? "stopped";
+  return (
+    current === "failed" ||
+    current === "unsupported" ||
+    current === "stop-failed"
+  );
+}
+
+/** Dashboard active-project card runtime label. */
+export function resolveActiveProjectRuntimeLabel(
+  phase: string | undefined,
+  isActiveProject: boolean,
+): string {
+  if (!isActiveProject) return "Idle";
+  const current = phase ?? "stopped";
+  if (current === "started") return "Active Runtime";
+  if (current === "failed" || current === "error" || current === "stop-failed")
+    return "Runtime failed";
+  if (current === "unsupported") return "Runtime unavailable";
+  if (current === "starting") return "Runtime starting";
+  return "Idle";
 }
 
 /** AI card heading tone. Mirrors the sidebar mapping. */
