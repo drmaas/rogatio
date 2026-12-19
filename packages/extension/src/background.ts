@@ -41,9 +41,7 @@ function isNativeHostMissingError(error: unknown): boolean {
 }
 
 export type NativeRuntimeStopPhase =
-  | NativeRuntimePhase
-  | "unsupported"
-  | "stop-failed";
+  NativeRuntimePhase | "unsupported" | "stop-failed";
 
 export interface NativeRuntimeAdapter {
   start(config: NativeRuntimeConfig): Promise<{

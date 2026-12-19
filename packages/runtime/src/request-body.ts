@@ -29,8 +29,7 @@ interface RequestBodyRegexAction {
 }
 
 export type RequestBodyAction =
-  | RequestBodyReplaceAction
-  | RequestBodyRegexAction;
+  RequestBodyReplaceAction | RequestBodyRegexAction;
 
 export interface RequestBodyOutput {
   readonly body: Uint8Array;

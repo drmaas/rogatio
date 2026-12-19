@@ -229,12 +229,7 @@ export const MAX_CONCURRENT_TRANSFORMS = 32;
 export const REVALIDATION_INTERVAL_MS = 5_000;
 
 export type NativeRuntimeState =
-  | "idle"
-  | "starting"
-  | "running"
-  | "stopping"
-  | "stopped"
-  | "unsupported";
+  "idle" | "starting" | "running" | "stopping" | "stopped" | "unsupported";
 
 export type AuthorityDenyReason =
   | "project-invalid"
@@ -269,8 +264,7 @@ export interface AuthorityDecisionDenied {
 }
 
 export type AuthorityDecision =
-  | AuthorityDecisionAllowed
-  | AuthorityDecisionDenied;
+  AuthorityDecisionAllowed | AuthorityDecisionDenied;
 
 export type EnvelopeMessageType =
   | "runtime.start"

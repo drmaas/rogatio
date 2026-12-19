@@ -4,8 +4,7 @@ export interface ParsedTestUrl {
 }
 
 export type ParseTestUrlResult =
-  | { ok: true; value: ParsedTestUrl }
-  | { ok: false };
+  { ok: true; value: ParsedTestUrl } | { ok: false };
 
 export function parseTestUrl(input: unknown): ParseTestUrlResult {
   if (typeof input !== "string" || input.length === 0) {

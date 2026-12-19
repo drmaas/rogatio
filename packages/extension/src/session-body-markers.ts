@@ -106,8 +106,7 @@ function removeIdsForBodyBand(live: ReadonlyArray<{ id: number }>): number[] {
 }
 
 type BodyMarkerInstallResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly reason: string };
+  { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 export interface BodyMarkerSessionHelper {
   install(

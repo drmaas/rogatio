@@ -113,8 +113,7 @@ async function writeHostWrapper(
 }
 
 type HostWrapperRollbackOutcome =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly detail: string };
+  { readonly ok: true } | { readonly ok: false; readonly detail: string };
 
 function formatRollbackFailureDetail(error: unknown): string {
   if (error instanceof Error) {
