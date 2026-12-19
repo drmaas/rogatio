@@ -45,6 +45,7 @@ import {
 } from "./project-file.js";
 import { runtimeControlDisabled } from "./runtime-controls.js";
 import {
+  resolveActiveProjectRuntimeLabel,
   resolveAiCard,
   resolveAiTone,
   resolveRuntimeRecoveryText,
@@ -1204,17 +1205,7 @@ function renderOverview(shell: HTMLElement): void {
     status.dataset.projectStatus = "true";
     status.className = "rogatio-project-status";
     const isActive = state.activeProjectId === id;
-    if (isActive && isStarted) {
-      status.textContent = "Active Runtime";
-    } else if (isActive && (phase === "failed" || phase === "error")) {
-      status.textContent = "Runtime failed";
-    } else if (isActive && phase === "unsupported") {
-      status.textContent = "Runtime unavailable";
-    } else if (isActive && phase === "starting") {
-      status.textContent = "Runtime starting";
-    } else {
-      status.textContent = "Idle";
-    }
+    status.textContent = resolveActiveProjectRuntimeLabel(phase, isActive);
     card.append(status);
 
     const stats = document.createElement("div");

@@ -147,6 +147,21 @@ export function runtimeNeedsWorkspaceAttention(
   );
 }
 
+/** Dashboard active-project card runtime label. */
+export function resolveActiveProjectRuntimeLabel(
+  phase: string | undefined,
+  isActiveProject: boolean,
+): string {
+  if (!isActiveProject) return "Idle";
+  const current = phase ?? "stopped";
+  if (current === "started") return "Active Runtime";
+  if (current === "failed" || current === "error" || current === "stop-failed")
+    return "Runtime failed";
+  if (current === "unsupported") return "Runtime unavailable";
+  if (current === "starting") return "Runtime starting";
+  return "Idle";
+}
+
 /** AI card heading tone. Mirrors the sidebar mapping. */
 export function resolveAiTone(input: AiCardInput): "ok" | "warn" | "muted" {
   if (input.aiSupported) return "ok";

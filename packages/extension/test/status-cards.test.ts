@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   type AiCardInput,
+  resolveActiveProjectRuntimeLabel,
   resolveAiCard,
   resolveAiTone,
   resolveRuntimeRecoveryText,
@@ -81,6 +82,31 @@ describe("resolveRuntimeStatusClass", () => {
       "rogatio-runtime-idle",
     );
     expect(resolveRuntimeStatusClass(undefined)).toBe("rogatio-runtime-idle");
+  });
+});
+
+describe("resolveActiveProjectRuntimeLabel", () => {
+  it("maps active-project phases including stop-failed", () => {
+    expect(resolveActiveProjectRuntimeLabel("started", true)).toBe(
+      "Active Runtime",
+    );
+    expect(resolveActiveProjectRuntimeLabel("failed", true)).toBe(
+      "Runtime failed",
+    );
+    expect(resolveActiveProjectRuntimeLabel("error", true)).toBe(
+      "Runtime failed",
+    );
+    expect(resolveActiveProjectRuntimeLabel("stop-failed", true)).toBe(
+      "Runtime failed",
+    );
+    expect(resolveActiveProjectRuntimeLabel("unsupported", true)).toBe(
+      "Runtime unavailable",
+    );
+    expect(resolveActiveProjectRuntimeLabel("starting", true)).toBe(
+      "Runtime starting",
+    );
+    expect(resolveActiveProjectRuntimeLabel("stopped", true)).toBe("Idle");
+    expect(resolveActiveProjectRuntimeLabel("stop-failed", false)).toBe("Idle");
   });
 });
 
