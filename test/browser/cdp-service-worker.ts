@@ -7,10 +7,7 @@ import type { WebDriver } from "selenium-webdriver";
 import { type CdpSession, openPageCdpSession } from "./cdp-session.js";
 
 export type CdpStopResult =
-  | "stopped"
-  | "no-target"
-  | "no-version"
-  | "cdp-error";
+  "stopped" | "no-target" | "no-version" | "cdp-error";
 
 type CdpWorkerVersionUpdatedPayload = {
   versions: Array<{

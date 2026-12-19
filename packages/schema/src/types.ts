@@ -44,12 +44,7 @@ export const HTTP_METHODS = Object.freeze([
 export type HttpMethod = (typeof HTTP_METHODS)[number];
 
 export type RuleType =
-  | "redirect"
-  | "query"
-  | "header"
-  | "response-body"
-  | "request-body"
-  | "mock";
+  "redirect" | "query" | "header" | "response-body" | "request-body" | "mock";
 
 export interface MockHeader {
   name: string;
@@ -138,8 +133,7 @@ export interface RequestBodyRegexAction {
 }
 
 export type RequestBodyAction =
-  | RequestBodyReplaceAction
-  | RequestBodyRegexAction;
+  RequestBodyReplaceAction | RequestBodyRegexAction;
 
 export interface RequestBodyPolicyConfig {
   localOrigins: string[];

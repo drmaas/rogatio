@@ -56,11 +56,7 @@ export type MockIntent =
   | { readonly source: "inline" };
 
 type MatchIndexIntent =
-  | RedirectIntent
-  | QueryIntent
-  | HeaderIntent
-  | BodyIntent
-  | MockIntent;
+  RedirectIntent | QueryIntent | HeaderIntent | BodyIntent | MockIntent;
 
 export interface MatchIndexEntry {
   readonly ruleId: string;

@@ -133,11 +133,7 @@ export type ProxyLevel =
   | "controlled_by_this_extension";
 
 export type ProxyMode =
-  | "pac_script"
-  | "direct"
-  | "auto_detect"
-  | "fixed_servers"
-  | "system";
+  "pac_script" | "direct" | "auto_detect" | "fixed_servers" | "system";
 
 export interface ProxySnapshot {
   readonly available: boolean;
