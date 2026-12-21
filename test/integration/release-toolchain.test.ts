@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -73,6 +74,55 @@ function runAssertReleaseToolchain(
     encoding: "utf8",
     env: { ...process.env, ...env },
   });
+}
+
+const RELEASE_BRANCH = "main";
+
+/** Local bare remote so semantic-release 26 verifyAuth (git push --dry-run) needs no GitHub credentials. */
+async function createBareReleaseRemote(): Promise<{
+  repositoryUrl: string;
+  cleanup: () => Promise<void>;
+}> {
+  const tempDir = await mkdtemp(join(tmpdir(), "rogatio-sr-remote-"));
+  try {
+    const barePath = join(tempDir, "origin.git");
+    const init = spawnSync("git", ["init", "--bare", barePath], {
+      encoding: "utf8",
+    });
+    expect(init.status, init.stderr || init.stdout).toBe(0);
+
+    const shallowUpdate = spawnSync(
+      "git",
+      ["config", "receive.shallowUpdate", "true"],
+      { cwd: barePath, encoding: "utf8" },
+    );
+    expect(
+      shallowUpdate.status,
+      shallowUpdate.stderr || shallowUpdate.stdout,
+    ).toBe(0);
+
+    const push = spawnSync(
+      "git",
+      ["push", barePath, `HEAD:refs/heads/${RELEASE_BRANCH}`],
+      { cwd: root, encoding: "utf8" },
+    );
+    expect(push.status, push.stderr || push.stdout).toBe(0);
+
+    const setHead = spawnSync(
+      "git",
+      ["symbolic-ref", "HEAD", `refs/heads/${RELEASE_BRANCH}`],
+      { cwd: barePath, encoding: "utf8" },
+    );
+    expect(setHead.status, setHead.stderr || setHead.stdout).toBe(0);
+
+    return {
+      repositoryUrl: pathToFileURL(barePath).href,
+      cleanup: () => rm(tempDir, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 const nodeOk =
@@ -167,24 +217,39 @@ describe("semantic-release 26 release toolchain", () => {
 
   it.skipIf(!nodeOk)(
     "semantic-release --dry-run --no-ci loads custom prepare and generateNotes plugins without tokens",
-    () => {
-      const env = { ...process.env };
-      delete env.GITHUB_TOKEN;
-      delete env.GH_TOKEN;
-      const result = spawnSync(
-        process.execPath,
-        [semanticReleaseCli, "--dry-run", "--no-ci"],
-        { cwd: root, encoding: "utf8", env },
-      );
-      const combined = `${result.stdout}\n${result.stderr}`;
-      expect(result.status, combined).toBe(0);
-      expect(combined).toContain(
-        'Loaded plugin "prepare" from "./scripts/release-extension-plugin.mjs"',
-      );
-      expect(combined).toContain(
-        'Loaded plugin "generateNotes" from "./scripts/release-notes-plugin.mjs"',
-      );
+    async () => {
+      const { repositoryUrl, cleanup } = await createBareReleaseRemote();
+      try {
+        const env = { ...process.env };
+        delete env.GITHUB_TOKEN;
+        delete env.GH_TOKEN;
+        delete env.NPM_TOKEN;
+        const result = spawnSync(
+          process.execPath,
+          [
+            semanticReleaseCli,
+            "--dry-run",
+            "--no-ci",
+            "--repository-url",
+            repositoryUrl,
+            // npm/github verifyConditions need registry tokens; changelog does not.
+            "--verify-conditions",
+            "@semantic-release/changelog",
+          ],
+          { cwd: root, encoding: "utf8", env },
+        );
+        const combined = `${result.stdout}\n${result.stderr}`;
+        expect(result.status, combined).toBe(0);
+        expect(combined).toContain(
+          'Loaded plugin "prepare" from "./scripts/release-extension-plugin.mjs"',
+        );
+        expect(combined).toContain(
+          'Loaded plugin "generateNotes" from "./scripts/release-notes-plugin.mjs"',
+        );
+      } finally {
+        await cleanup();
+      }
     },
-    30_000,
+    60_000,
   );
 });
