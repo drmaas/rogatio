@@ -84,40 +84,45 @@ async function createBareReleaseRemote(): Promise<{
   cleanup: () => Promise<void>;
 }> {
   const tempDir = await mkdtemp(join(tmpdir(), "rogatio-sr-remote-"));
-  const barePath = join(tempDir, "origin.git");
-  const init = spawnSync("git", ["init", "--bare", barePath], {
-    encoding: "utf8",
-  });
-  expect(init.status, init.stderr || init.stdout).toBe(0);
+  try {
+    const barePath = join(tempDir, "origin.git");
+    const init = spawnSync("git", ["init", "--bare", barePath], {
+      encoding: "utf8",
+    });
+    expect(init.status, init.stderr || init.stdout).toBe(0);
 
-  const shallowUpdate = spawnSync(
-    "git",
-    ["config", "receive.shallowUpdate", "true"],
-    { cwd: barePath, encoding: "utf8" },
-  );
-  expect(
-    shallowUpdate.status,
-    shallowUpdate.stderr || shallowUpdate.stdout,
-  ).toBe(0);
+    const shallowUpdate = spawnSync(
+      "git",
+      ["config", "receive.shallowUpdate", "true"],
+      { cwd: barePath, encoding: "utf8" },
+    );
+    expect(
+      shallowUpdate.status,
+      shallowUpdate.stderr || shallowUpdate.stdout,
+    ).toBe(0);
 
-  const push = spawnSync(
-    "git",
-    ["push", barePath, `HEAD:refs/heads/${RELEASE_BRANCH}`],
-    { cwd: root, encoding: "utf8" },
-  );
-  expect(push.status, push.stderr || push.stdout).toBe(0);
+    const push = spawnSync(
+      "git",
+      ["push", barePath, `HEAD:refs/heads/${RELEASE_BRANCH}`],
+      { cwd: root, encoding: "utf8" },
+    );
+    expect(push.status, push.stderr || push.stdout).toBe(0);
 
-  const setHead = spawnSync(
-    "git",
-    ["symbolic-ref", "HEAD", `refs/heads/${RELEASE_BRANCH}`],
-    { cwd: barePath, encoding: "utf8" },
-  );
-  expect(setHead.status, setHead.stderr || setHead.stdout).toBe(0);
+    const setHead = spawnSync(
+      "git",
+      ["symbolic-ref", "HEAD", `refs/heads/${RELEASE_BRANCH}`],
+      { cwd: barePath, encoding: "utf8" },
+    );
+    expect(setHead.status, setHead.stderr || setHead.stdout).toBe(0);
 
-  return {
-    repositoryUrl: pathToFileURL(barePath).href,
-    cleanup: () => rm(tempDir, { recursive: true, force: true }),
-  };
+    return {
+      repositoryUrl: pathToFileURL(barePath).href,
+      cleanup: () => rm(tempDir, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 const nodeOk =
