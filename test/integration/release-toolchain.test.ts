@@ -90,6 +90,16 @@ async function createBareReleaseRemote(): Promise<{
   });
   expect(init.status, init.stderr || init.stdout).toBe(0);
 
+  const shallowUpdate = spawnSync(
+    "git",
+    ["config", "receive.shallowUpdate", "true"],
+    { cwd: barePath, encoding: "utf8" },
+  );
+  expect(
+    shallowUpdate.status,
+    shallowUpdate.stderr || shallowUpdate.stdout,
+  ).toBe(0);
+
   const push = spawnSync(
     "git",
     ["push", barePath, `HEAD:refs/heads/${RELEASE_BRANCH}`],
