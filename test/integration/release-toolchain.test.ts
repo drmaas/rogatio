@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { MINIMUM_NODE_VERSION } from "../../packages/runtime/src/doctor.js";
@@ -22,17 +22,6 @@ async function semanticReleaseNpmPluginRoot(repoRoot: string): Promise<string> {
     require.resolve("@semantic-release/npm", { paths: [semanticReleaseRoot] }),
     "..",
   );
-}
-
-async function publishCliNpmVersion(repoRoot: string): Promise<string> {
-  const npmPluginRoot = await semanticReleaseNpmPluginRoot(repoRoot);
-  const require = createRequire(join(repoRoot, "package.json"));
-  const execaPath = require.resolve("execa", { paths: [npmPluginRoot] });
-  const { execaSync } = await import(pathToFileURL(execaPath).href);
-  return execaSync("npm", ["--version"], {
-    cwd: repoRoot,
-    preferLocal: true,
-  }).stdout.trim();
 }
 
 async function bundledNpmVersion(repoRoot: string): Promise<string> {
@@ -68,15 +57,52 @@ function raisedFloorAbove(version: string): string {
 
 function runAssertReleaseToolchain(
   env: Record<string, string | undefined> = {},
+  npmShimDir?: string,
 ) {
+  const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
+  if (npmShimDir) {
+    mergedEnv.PATH = `${npmShimDir}${delimiter}${process.env.PATH ?? ""}`;
+  }
   return spawnSync(process.execPath, ["scripts/assert-release-toolchain.mjs"], {
     cwd: root,
     encoding: "utf8",
-    env: { ...process.env, ...env },
+    env: mergedEnv,
   });
 }
 
+/** Fake npm CLI on PATH so floor tests do not depend on the host npm version. */
+async function createNpmShim(version: string): Promise<{
+  pathDir: string;
+  cleanup: () => Promise<void>;
+}> {
+  if (!/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error(`Invalid shimmed npm version: ${version}`);
+  }
+  const tempDir = await mkdtemp(join(tmpdir(), "rogatio-npm-shim-"));
+  try {
+    const posixShim = join(tempDir, "npm");
+    await writeFile(posixShim, `#!/bin/sh\necho ${version}\n`);
+    if (process.platform !== "win32") {
+      await chmod(posixShim, 0o755);
+    }
+    await writeFile(join(tempDir, "npm.cmd"), `@echo ${version}\r\n`);
+    return {
+      pathDir: tempDir,
+      cleanup: () => rm(tempDir, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 const RELEASE_BRANCH = "main";
+/** verifyConditions plugin used by the tokenless dry-run below; the others need registry tokens. */
+const TOKENLESS_VERIFY_CONDITIONS_PLUGIN = "@semantic-release/changelog";
+const TOKEN_REQUIRED_VERIFY_CONDITIONS_PLUGINS = [
+  "@semantic-release/npm",
+  "@semantic-release/github",
+] as const;
 
 /** Local bare remote so semantic-release 26 verifyAuth (git push --dry-run) needs no GitHub credentials. */
 async function createBareReleaseRemote(): Promise<{
@@ -165,55 +191,100 @@ describe("semantic-release 26 release toolchain", () => {
   it.skipIf(!nodeOk)(
     "assert-release-toolchain exits 0 when resolved npm versions meet real floors",
     async () => {
-      const publishNpm = await publishCliNpmVersion(root);
-      const bundledNpm = await bundledNpmVersion(root);
-      const result = runAssertReleaseToolchain();
-      expect(result.status, result.stderr || result.stdout).toBe(0);
-      expect(result.stdout).toContain(`publish npm ${publishNpm}`);
-      expect(result.stdout).toContain(`bundled npm ${bundledNpm}`);
+      const npmVersion = MIN_PUBLISH_CLI_NPM_VERSION;
+      const { pathDir, cleanup } = await createNpmShim(npmVersion);
+      try {
+        const bundledNpm = await bundledNpmVersion(root);
+        const result = runAssertReleaseToolchain({}, pathDir);
+        expect(result.status, result.stderr || result.stdout).toBe(0);
+        expect(result.stdout).toContain(`publish npm ${npmVersion}`);
+        expect(result.stdout).toContain(`bundled npm ${bundledNpm}`);
+      } finally {
+        await cleanup();
+      }
     },
   );
 
   it.skipIf(!nodeOk)(
     "assert-release-toolchain exits 1 when publish CLI npm is below a raised floor",
     async () => {
-      const publishNpm = await publishCliNpmVersion(root);
-      const raised = raisedFloorAbove(publishNpm);
-      const result = runAssertReleaseToolchain({
-        [RAISE_PUBLISH_CLI_NPM_ENV]: raised,
-      });
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(
-        `npm publish CLI ${publishNpm} is below ${raised}`,
-      );
+      const npmVersion = MIN_PUBLISH_CLI_NPM_VERSION;
+      const raised = raisedFloorAbove(npmVersion);
+      const { pathDir, cleanup } = await createNpmShim(npmVersion);
+      try {
+        const result = runAssertReleaseToolchain(
+          { [RAISE_PUBLISH_CLI_NPM_ENV]: raised },
+          pathDir,
+        );
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          `npm publish CLI ${npmVersion} is below ${raised}`,
+        );
+      } finally {
+        await cleanup();
+      }
     },
   );
 
   it.skipIf(!nodeOk)(
     "assert-release-toolchain exits 1 when bundled npm is below a raised floor",
     async () => {
-      const bundledNpm = await bundledNpmVersion(root);
-      const raised = raisedFloorAbove(bundledNpm);
-      const result = runAssertReleaseToolchain({
-        [RAISE_BUNDLED_NPM_ENV]: raised,
-      });
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(
-        `@semantic-release/npm bundled npm ${bundledNpm} is below ${raised}`,
-      );
+      const npmVersion = MIN_PUBLISH_CLI_NPM_VERSION;
+      const { pathDir, cleanup } = await createNpmShim(npmVersion);
+      try {
+        const bundledNpm = await bundledNpmVersion(root);
+        const raised = raisedFloorAbove(bundledNpm);
+        const result = runAssertReleaseToolchain(
+          { [RAISE_BUNDLED_NPM_ENV]: raised },
+          pathDir,
+        );
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          `@semantic-release/npm bundled npm ${bundledNpm} is below ${raised}`,
+        );
+      } finally {
+        await cleanup();
+      }
     },
   );
 
   it.skipIf(!nodeOk)(
     "assert-release-toolchain ignores floor env overrides that would lower the real floors",
     async () => {
-      const result = runAssertReleaseToolchain({
-        [RAISE_PUBLISH_CLI_NPM_ENV]: "1.0.0",
-        [RAISE_BUNDLED_NPM_ENV]: "1.0.0",
-      });
-      expect(result.status, result.stderr || result.stdout).toBe(0);
+      const { pathDir, cleanup } = await createNpmShim(
+        MIN_PUBLISH_CLI_NPM_VERSION,
+      );
+      try {
+        const result = runAssertReleaseToolchain(
+          {
+            [RAISE_PUBLISH_CLI_NPM_ENV]: "1.0.0",
+            [RAISE_BUNDLED_NPM_ENV]: "1.0.0",
+          },
+          pathDir,
+        );
+        expect(result.status, result.stderr || result.stdout).toBe(0);
+      } finally {
+        await cleanup();
+      }
     },
   );
+
+  it("keeps npm and github verifyConditions plugins configured in .releaserc.json", async () => {
+    const config: unknown = JSON.parse(
+      await readFile(join(root, ".releaserc.json"), "utf8"),
+    );
+    expect(config).toBeTypeOf("object");
+    expect(config).not.toBeNull();
+    const plugins = (config as { plugins?: unknown }).plugins;
+    expect(Array.isArray(plugins)).toBe(true);
+    const pluginNames = (plugins as unknown[]).map((entry) =>
+      Array.isArray(entry) ? entry[0] : entry,
+    );
+    expect(pluginNames).toContain(TOKENLESS_VERIFY_CONDITIONS_PLUGIN);
+    for (const plugin of TOKEN_REQUIRED_VERIFY_CONDITIONS_PLUGINS) {
+      expect(pluginNames).toContain(plugin);
+    }
+  });
 
   it.skipIf(!nodeOk)(
     "semantic-release --dry-run --no-ci loads custom prepare and generateNotes plugins without tokens",
@@ -234,7 +305,7 @@ describe("semantic-release 26 release toolchain", () => {
             repositoryUrl,
             // npm/github verifyConditions need registry tokens; changelog does not.
             "--verify-conditions",
-            "@semantic-release/changelog",
+            TOKENLESS_VERIFY_CONDITIONS_PLUGIN,
           ],
           { cwd: root, encoding: "utf8", env },
         );
